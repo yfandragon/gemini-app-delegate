@@ -67,52 +67,90 @@ flowchart LR
 
 ---
 
-## 安装与验证
+## 安装与 3 分钟小白上手教学
+
+### 第一步：安装底层驱动 `cua-driver` 并授权
+
+1. 打开 macOS **终端（Terminal）**，安装 [`cua-driver`](https://github.com/trycua/cua)：
+   ```bash
+   brew install --cask cuadriver
+   ```
+2. 授予「辅助功能」权限（在弹出的系统设置里勾选 `CuaDriver`）：
+   ```bash
+   cua-driver permissions grant
+   ```
+3. 打开官方 `/Applications/Gemini.app`，登录你的 Google 账号（**不切换为 Task 也能直接用 Chat 模式**；如果你后续需要用 Task 模式读写文件夹，可在 `Gemini.app` 里点「任务 → 文件夹 → 添加新文件夹…」提前授权一个目录）。
+
+### 第二步：安装本改造版 `gemini-app-delegate`
 
 ```bash
-# 推荐用 uv 安装
-uv tool install git+https://github.com/monkey-sking/gemini-app-delegate.git
-
-# 或 pipx
-pipx install git+https://github.com/monkey-sking/gemini-app-delegate.git
-
-# 验证环境并刷新预授权目录列表
-gemini-app-delegate doctor
-gemini-app-delegate folders --refresh
+# 推荐用 uv 一键安装（如果没有 uv，先执行 brew install uv）
+uv tool install --reinstall git+https://github.com/yfandragon/gemini-app-delegate.git
 ```
+
+### 第三步：一键自检环境
+
+确保 `Gemini.app` 处于打开状态（最小化或放在后台桌面都可以），在终端运行：
+
+```bash
+gemini-app-delegate doctor
+```
+
+看到 `"ok": true` 且 `ui_contract.ok` 为 `true`，就说明配置成功了！
 
 ---
 
-## CLI 快速上手
+## 小白常见使用场景（直接抄作业）
 
+### 场景 1：日常问问题 / 写方案（纯后台 Chat 模式，最快、零弹窗）
+不想打断当前工作窗口、也不想手动打开 `Gemini.app` 复制粘贴时，直接一行命令提问：
 ```bash
-# 1. 在项目目录内只读分析（自动挂载最窄授权目录，不污染 .gitignore）
+gemini-app-delegate run --prompt "用通俗易懂的话解释一下什么是反向代理"
+```
+> 后台自动完成输入与读取，**不抢屏幕焦点、不污染剪贴板**。
+
+### 场景 2：围绕同一个话题多轮追问（`--session-key` 防串台）
+给本次对话起一个名字（比如 `learn-k8s`），之后每次带同一个 `--session-key` 提问，都会精准续接 `Gemini.app` 里同一个对话，哪怕你中途自己切去看过别的聊天记录，它也会在后台自动切回来：
+```bash
+# 第 1 轮：开启并绑定到 learn-k8s 会话
+gemini-app-delegate run --session-key learn-k8s --prompt "我准备学 Kubernetes，先记住我的基础：熟悉 Docker。"
+
+# 第 2 轮：继续追问（自动续接同一会话，记住上一轮内容）
+gemini-app-delegate run --session-key learn-k8s --prompt "基于我的基础，给我列一个 7 天学习计划"
+
+# 查看当前所有绑定会话
+gemini-app-delegate sessions
+```
+如果想在这个 `session-key` 下另起新话题，加 `--new-chat` 即可。
+
+### 场景 3：让 Gemini 帮我读代码 / 审文档（`--context-path` 免文件夹授权）
+想让 Gemini 帮你做 Code Review、排查报错、总结文档，又不想点 Task 模式的文件夹授权弹窗？用 `--context-path` 把文件或整个代码目录传给它：
+```bash
+# 传入单个文件或整个目录（可多次传 --context-path）
+gemini-app-delegate run \
+  --session-key code-review \
+  --context-path ~/dev/my-app/src \
+  --prompt "帮我梳理这个模块的核心流程，看看有没有明显 bug"
+```
+> **安全机制**：本地打包时会自动跳过 `.git`、`node_modules`、二进制文件以及 `.env`、`*.pem`、`*.key`、`secret` 等敏感文件，不会把密钥发出去。
+
+### 场景 4：让 Gemini 直接修改本地文件（Task 模式 `--workdir`）
+只有真的需要 Gemini 自己动手改本地文件或跑离线脚本写报告时，才传 `--workdir` 触发 Task 模式：
+```bash
+# 只读分析并写入结果文件
 gemini-app-delegate run \
   --workdir ~/dev/my-app \
-  --context-file ~/dev/my-app/README.md \
-  --prompt "审查当前架构并输出最小可行重构方案" \
+  --prompt "审查当前架构并输出重构建议" \
   --no-wait
 
-# 2. 允许直接修改项目目录内的目标文件
+# 允许直接修改工作目录内的目标文件
 gemini-app-delegate run \
   --workdir ~/dev/my-app \
   --direct \
-  --prompt "按 docs/spec.md 更新对应文案，完成后把改动清单写入结果文件" \
+  --prompt "按 docs/spec.md 更新文案" \
   --no-wait
 
-# 3. 独立深度调研（自动选择安全默认交接目录）
-gemini-app-delegate run \
-  --prompt "对比 2026 年主流本地优先同步引擎，附一手参考链接" \
-  --no-wait
-
-# 4. 多目录协同（项目仓 + Downloads 素材）
-gemini-app-delegate run \
-  --workdir ~/dev/my-app \
-  --folder ~/Downloads \
-  --prompt "分析 ~/Downloads/data.csv 并在 ~/Downloads/out/ 生成可视化图表" \
-  --no-wait
-
-# 5. 查询状态 / 等待完成 / 读取结果（无锁，可并发）
+# 查询 / 等待 / 读取 Task 模式结果
 gemini-app-delegate status <job_id>
 gemini-app-delegate wait <job_id> --timeout 600
 gemini-app-delegate read <job_id>
@@ -121,20 +159,45 @@ gemini-app-delegate jobs
 
 ---
 
-## 接入 MCP（Claude Code / Codex / Antigravity / Cursor）
+## 接入 Orca / Claude Code / Codex / Antigravity / Cursor（MCP 手把手配置）
 
+先查一下本机命令的完整路径（GUI 客户端往往不读你的 shell `PATH`，填完整路径最稳）：
+
+```bash
+which gemini-app-delegate
+# 常见输出：/Users/你的用户名/.local/bin/gemini-app-delegate
+```
+
+### 1. 在 Orca（Bot 或客户端）中添加自定义 MCP
+在 Orca **设置 > MCP 服务器 > 添加自定义服务器**：
+- **名称**：随便起（例如 `gapp`）
+- **类型**：运行命令（stdio）
+- **可执行文件**：填上面 `which` 查到的完整路径（如 `~/.local/bin/gemini-app-delegate`）
+- **参数**：`--mcp`
+
+配置好后，在对话里直接说：
+- `用 gapp 帮我解释下这段报错，session_key 用 debug-1`
+- `用 gapp 读一下 ~/dev/my-app/src 目录（走 context_paths），帮我做个 code review`
+
+### 2. 在 JSON 配置文件型客户端中接入
+（适用于 `claude_desktop_config.json`、`.mcp.json`、Cursor MCP、Antigravity `mcp_config.json` 等）
 ```json
 {
   "mcpServers": {
-    "gemini-app-delegate": {
-      "command": "gemini-app-delegate",
+    "gapp": {
+      "command": "/Users/你的用户名/.local/bin/gemini-app-delegate",
       "args": ["--mcp"]
     }
   }
 }
 ```
 
-同时提供通用 Agent Skill（[`skills/gemini-app-delegate/SKILL.md`](skills/gemini-app-delegate/SKILL.md)），放进任意支持 Skill 的 Agent 即可自动按能力边界分流任务。
+### 常见问题（FAQ）
+- **模型怎么选？**：默认**不会擅自替你切换模型**，你在 `Gemini.app` 里当前选了哪个模型（如 Pro / Flash），它就用哪个模型。
+- **小号额度用完了会怎样？**：工具检测到限流提示后会返回 `QUOTA_LIMITED` 并标记不可自动重试，避免你的 Agent 死循环空耗，方便直接切回主模型继续干活。
+- **为什么不建议开太多并发？**：内部已带 `dispatch.lock` 串行排队和 2 秒冷却间隔，保护账号不容易触发降级。
+
+同时提供通用 Agent Skill（[`skills/gemini-app-delegate/SKILL.md`](skills/gemini-app-delegate/SKILL.md)），放进支持 Skill 的 Agent 即可自动按能力边界分流任务。
 
 ---
 

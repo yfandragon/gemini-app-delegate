@@ -68,59 +68,62 @@ flowchart LR
 
 ---
 
-## Installation
+## Installation & Beginner Guide (3 Steps)
 
-```bash
-# With uv (recommended)
-uv tool install git+https://github.com/monkey-sking/gemini-app-delegate.git
+1. **Install `cua-driver` & grant Accessibility permission**:
+   ```bash
+   brew install --cask cuadriver
+   cua-driver permissions grant
+   ```
+   Open `/Applications/Gemini.app` and sign in. (Chat Mode works out of the box with no folder setup; if you also want Task Mode, pre-authorize at least one folder once under **Task → Folders → Add new folder...**.)
 
-# Or with pipx
-pipx install git+https://github.com/monkey-sking/gemini-app-delegate.git
+2. **Install this fork**:
+   ```bash
+   uv tool install --reinstall git+https://github.com/yfandragon/gemini-app-delegate.git
+   ```
 
-# Or from a local clone
-git clone https://github.com/monkey-sking/gemini-app-delegate.git
-cd gemini-app-delegate
-uv tool install --editable .
-```
-
-Verify your setup:
-```bash
-gemini-app-delegate doctor
-gemini-app-delegate folders --refresh
-```
+3. **Verify setup**:
+   ```bash
+   gemini-app-delegate doctor
+   ```
+   When `"ok": true` and `ui_contract.ok` is `true`, you are ready to go.
 
 ---
 
-## CLI Quick Start
+## Common Use Cases
 
+### 1. Fast Background Q&A (Chat Mode — Default, Zero Popups)
 ```bash
-# 1. Read-only analysis inside a project folder (auto-mounts narrowest authorized folder)
-gemini-app-delegate run \
-  --workdir ~/dev/my-app \
-  --context-file ~/dev/my-app/README.md \
-  --prompt "Audit the architecture and propose a minimal refactor plan" \
-  --no-wait
+gemini-app-delegate run --prompt "Explain reverse proxies in simple terms"
+```
 
-# 2. Allow direct edits inside the project folder
-gemini-app-delegate run \
-  --workdir ~/dev/my-app \
-  --direct \
-  --prompt "Refactor docs/ according to the new API spec and list all changed files" \
-  --no-wait
+### 2. Multi-Turn Conversations Without Losing Context (`--session-key`)
+Bind a topic key so follow-ups always return to the same `Gemini.app` conversation (even if you manually clicked another chat in between):
+```bash
+gemini-app-delegate run --session-key learn-k8s --prompt "Remember I know Docker basics."
+gemini-app-delegate run --session-key learn-k8s --prompt "Give me a 7-day Kubernetes study plan."
+gemini-app-delegate sessions
+```
+Pass `--new-chat` to start a fresh thread under that key.
 
-# 3. Standalone research (auto-picks a safe default handoff dir)
+### 3. Code Review / Doc Analysis Without Folder Dialogs (`--context-path`)
+Pack local files or directories into Chat Mode (automatically skips `.git`, `node_modules`, binary files, `.env`, `*.pem`, `*.key`, and secret-named files):
+```bash
 gemini-app-delegate run \
-  --prompt "Compare the top 5 local-first sync engines in 2026 with primary-source URLs" \
-  --no-wait
+  --session-key code-review \
+  --context-path ~/dev/my-app/src \
+  --prompt "Summarize this module's architecture and highlight potential bugs"
+```
 
-# 4. Multi-folder task (e.g. project repo + Downloads)
-gemini-app-delegate run \
-  --workdir ~/dev/my-app \
-  --folder ~/Downloads \
-  --prompt "Analyze ~/Downloads/export.csv and generate SVG charts into ~/Downloads/out/" \
-  --no-wait
+### 4. Local File Edits or Offline Scripts (Task Mode `--workdir`)
+```bash
+# Read-only Task analysis
+gemini-app-delegate run --workdir ~/dev/my-app --prompt "Audit architecture and write a refactor plan" --no-wait
 
-# 5. Check status, wait, or read result (lock-free)
+# Direct file edits inside workdir
+gemini-app-delegate run --workdir ~/dev/my-app --direct --prompt "Update docs/ per spec" --no-wait
+
+# Check status, wait, or read result
 gemini-app-delegate status <job_id>
 gemini-app-delegate wait <job_id> --timeout 600
 gemini-app-delegate read <job_id>

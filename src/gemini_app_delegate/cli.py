@@ -25,6 +25,7 @@ import contextlib
 import fcntl
 import json
 import os
+import plistlib
 import re
 import secrets
 import shutil
@@ -42,34 +43,80 @@ JOBS_DIR = CACHE_DIR / "jobs"
 LOCK_FILE = CACHE_DIR / "dispatch.lock"
 FOLDERS_CACHE_FILE = CACHE_DIR / "folders_cache.json"
 CHAT_STATE_FILE = CACHE_DIR / "chat_state.json"
+SESSIONS_FILE = CACHE_DIR / "sessions.json"
 FOLDERS_CACHE_TTL_SEC = 600
-CHAT_MAX_TURNS = 10
 CHAT_COOLDOWN_SEC = 2.0
+TESTED_GEMINI_APP_VERSION = "1.156.8.1774"
+DEFAULT_MAX_CONTEXT_BYTES = 120_000
+HARD_MAX_CONTEXT_BYTES = 200_000
+MAX_SINGLE_CONTEXT_FILE_BYTES = 48_000
 GEMINI_APP_BUNDLE = Path("/Applications/Gemini.app")
 SENTINEL_PREFIX = "<!-- GEMINI_DELEGATE_DONE:"
 SENTINEL_SUFFIX = " -->"
 
-# UI element identifiers and multilingual labels (zh-Hans & en) for macOS Gemini.app
-SIDEBAR_TOGGLE_IDS = ("sidebar_toggle",)
-SIDEBAR_TOGGLE_LABELS = ("打开/关闭边栏", "Toggle Sidebar", "Show Sidebar", "Hide Sidebar")
-NEW_CHAT_LABELS = ("发起新对话", "New chat", "New Chat")
-TASK_MODE_IDS = ("chat-input-mode-assign",)
-TASK_MODE_LABELS = ("任务", "Task", "Tasks")
-ASK_MODE_IDS = ("chat-input-mode-ask",)
-ASK_MODE_LABELS = ("对话", "Ask", "Chat")
-FOLDER_BTN_LABELS = ("文件夹", "Folders", "Connected folders", "Folder")
-SEND_BTN_IDS = ("send_button",)
-SEND_BTN_LABELS = ("提交", "发送", "Submit", "Send")
-STOP_BTN_IDS = ("stop_button",)
-STOP_BTN_LABELS = ("停止回答", "Stop", "Stop responding")
-REMOVE_BTN_LABELS = ("移除", "Remove")
-SEARCH_FOLDER_LABELS = ("搜索文件夹", "Search folders", "Search folder")
-MODEL_BTN_IDS = ("tab_stop_model_selector",)
-COPY_BTN_IDS = ("copy-button",)
-COPY_BTN_LABELS = ("复制回答", "Copy response", "Copy")
-INPUT_TEXTAREA_LABELS = ("问问 Gemini", "Ask Gemini", "分配任务", "接下来做什么？")
-TASK_INPUT_LABELS = ("分配任务", "接下来做什么？")
-DISCLAIMER_PREFIXES = ("Gemini 是一款 AI 工具", "Gemini can make mistakes")
+# Centralized UI adapter & selectors (verified on Gemini.app 1.156.8.1774)
+UI_ADAPTER: Dict[str, Any] = {
+    "tested_version": TESTED_GEMINI_APP_VERSION,
+    "conversation_id_prefix": "sidebar.conversation.",
+    "sidebar_toggle_ids": ["sidebar_toggle"],
+    "sidebar_toggle_labels": ["打开/关闭边栏", "Toggle Sidebar", "Show Sidebar", "Hide Sidebar"],
+    "new_chat_labels": ["发起新对话", "New chat", "New Chat"],
+    "task_mode_ids": ["chat-input-mode-assign"],
+    "task_mode_labels": ["任务", "Task", "Tasks"],
+    "ask_mode_ids": ["chat-input-mode-ask"],
+    "ask_mode_labels": ["对话", "Ask", "Chat"],
+    "folder_btn_labels": ["文件夹", "Folders", "Connected folders", "Folder"],
+    "send_btn_ids": ["send_button"],
+    "send_btn_labels": ["提交", "发送", "Submit", "Send"],
+    "stop_btn_ids": ["stop_button"],
+    "stop_btn_labels": ["停止回答", "Stop", "Stop responding"],
+    "remove_btn_labels": ["移除", "Remove"],
+    "search_folder_labels": ["搜索文件夹", "Search folders", "Search folder"],
+    "model_btn_ids": ["tab_stop_model_selector"],
+    "copy_btn_ids": ["copy-button"],
+    "copy_btn_labels": ["复制回答", "Copy response", "Copy"],
+    "input_textarea_labels": ["问问 Gemini", "Ask Gemini", "分配任务", "接下来做什么？"],
+    "task_input_labels": ["分配任务", "接下来做什么？"],
+    "task_ui_ids": ["floating_work_pane_button"],
+    "task_ui_labels": ["文件夹", "Folders", "移除", "Remove"],
+    "disclaimer_prefixes": ["Gemini 是一款 AI 工具", "Gemini can make mistakes"],
+    "quota_error_patterns": [
+        "已达到使用上限",
+        "达到使用上限",
+        "使用量上限",
+        "额度已用完",
+        "请求过于频繁",
+        "达到限额",
+        "稍后再试",
+        "reached your limit",
+        "usage limit",
+        "rate limit",
+        "too many requests",
+        "quota exceeded",
+        "try again later",
+    ],
+}
+
+SIDEBAR_TOGGLE_IDS = tuple(UI_ADAPTER["sidebar_toggle_ids"])
+SIDEBAR_TOGGLE_LABELS = tuple(UI_ADAPTER["sidebar_toggle_labels"])
+NEW_CHAT_LABELS = tuple(UI_ADAPTER["new_chat_labels"])
+TASK_MODE_IDS = tuple(UI_ADAPTER["task_mode_ids"])
+TASK_MODE_LABELS = tuple(UI_ADAPTER["task_mode_labels"])
+ASK_MODE_IDS = tuple(UI_ADAPTER["ask_mode_ids"])
+ASK_MODE_LABELS = tuple(UI_ADAPTER["ask_mode_labels"])
+FOLDER_BTN_LABELS = tuple(UI_ADAPTER["folder_btn_labels"])
+SEND_BTN_IDS = tuple(UI_ADAPTER["send_btn_ids"])
+SEND_BTN_LABELS = tuple(UI_ADAPTER["send_btn_labels"])
+STOP_BTN_IDS = tuple(UI_ADAPTER["stop_btn_ids"])
+STOP_BTN_LABELS = tuple(UI_ADAPTER["stop_btn_labels"])
+REMOVE_BTN_LABELS = tuple(UI_ADAPTER["remove_btn_labels"])
+SEARCH_FOLDER_LABELS = tuple(UI_ADAPTER["search_folder_labels"])
+MODEL_BTN_IDS = tuple(UI_ADAPTER["model_btn_ids"])
+COPY_BTN_IDS = tuple(UI_ADAPTER["copy_btn_ids"])
+COPY_BTN_LABELS = tuple(UI_ADAPTER["copy_btn_labels"])
+INPUT_TEXTAREA_LABELS = tuple(UI_ADAPTER["input_textarea_labels"])
+TASK_INPUT_LABELS = tuple(UI_ADAPTER["task_input_labels"])
+DISCLAIMER_PREFIXES = tuple(UI_ADAPTER["disclaimer_prefixes"])
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -264,18 +311,36 @@ def strip_sentinel(text: str, job_id: str) -> str:
     return text.replace(make_sentinel(job_id), "").rstrip() + "\n"
 
 
+def get_gemini_app_version() -> Optional[str]:
+    plist_path = GEMINI_APP_BUNDLE / "Contents" / "Info.plist"
+    if not plist_path.exists():
+        return None
+    try:
+        with plist_path.open("rb") as fh:
+            info = plistlib.load(fh)
+        ver = info.get("CFBundleShortVersionString") or info.get("CFBundleVersion")
+        return str(ver) if ver else None
+    except Exception:
+        return None
+
+
 def detect_caller(explicit: Optional[str] = None) -> str:
     if explicit:
         return explicit
     for env_key, name in (
         ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"),
         ("CODEX_THREAD_ID", "codex"),
+        ("DEEPSEEK_HARNESS", "dsh"),
+        ("ORCA_BOT_ID", "orca"),
+        ("ORCA_SESSION_ID", "orca"),
         ("CLAUDECODE", "claude-code"),
         ("CURSOR_AGENT", "cursor"),
         ("OPENCODE", "opencode"),
     ):
         if os.environ.get(env_key):
             return name
+    if any(k.startswith("DSH_") and os.environ.get(k) for k in os.environ):
+        return "dsh"
     return "cli"
 
 
@@ -515,7 +580,7 @@ class CuaClient:
 
 def _el_texts(el: Dict[str, Any]) -> Tuple[str, str, str, str]:
     return (
-        str(el.get("identifier") or ""),
+        str(el.get("automation_id") or el.get("identifier") or ""),
         str(el.get("label") or ""),
         str(el.get("description") or ""),
         str(el.get("title") or ""),
@@ -1173,33 +1238,324 @@ def dispatch_task(
 
 
 # ---------------------------------------------------------------------------
-# Fast background Chat Mode (zero focus steal, zero clipboard, zero files)
+# Fast background Chat Mode (zero focus steal, zero clipboard, session-bound)
 # ---------------------------------------------------------------------------
+
+_PACK_SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".cache",
+    "target",
+    ".idea",
+    ".vscode",
+    ".gemini-handoff",
+}
+_PACK_BINARY_EXTS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".bmp",
+    ".pdf",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".bz2",
+    ".xz",
+    ".7z",
+    ".rar",
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".exe",
+    ".bin",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".mp3",
+    ".mp4",
+    ".mov",
+    ".wav",
+    ".sqlite",
+    ".sqlite3",
+    ".db",
+    ".dmg",
+    ".pkg",
+}
+_PACK_SENSITIVE_EXTS = {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".crt"}
+_PACK_SENSITIVE_EXACT = {".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa"}
+_PACK_ENV_SAFE = {".env.example", ".env.sample", ".env.template"}
+_PACK_SENSITIVE_SUBSTRS = ("secret", "credential", "private_key", "token.json", "auth.json")
+
+
+def _is_sensitive_filename(path: Path) -> bool:
+    name = path.name.lower()
+    if name in _PACK_ENV_SAFE:
+        return False
+    if name in _PACK_SENSITIVE_EXACT or name.startswith(".env."):
+        return True
+    if path.suffix.lower() in _PACK_SENSITIVE_EXTS:
+        return True
+    if any(sub in name for sub in _PACK_SENSITIVE_SUBSTRS):
+        return True
+    return False
+
+
+def _is_binary_file(path: Path) -> bool:
+    if path.suffix.lower() in _PACK_BINARY_EXTS:
+        return True
+    try:
+        with path.open("rb") as fh:
+            chunk = fh.read(4096)
+        return b"\x00" in chunk
+    except Exception:
+        return True
+
+
+def _collect_dir_files(root: Path) -> List[Path]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            files: List[Path] = []
+            for raw_rel in proc.stdout.splitlines():
+                rel = raw_rel.strip()
+                if not rel:
+                    continue
+                cand = (root / rel).resolve()
+                if any(part in _PACK_SKIP_DIRS for part in cand.parts):
+                    continue
+                if cand.is_file() and is_subpath(cand, root):
+                    files.append(cand)
+            if files:
+                return sorted(set(files), key=lambda p: str(p))
+    except Exception:
+        pass
+
+    walked: List[Path] = []
+    for cur, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _PACK_SKIP_DIRS)
+        cur_path = Path(cur)
+        for fname in sorted(filenames):
+            fpath = (cur_path / fname).resolve()
+            if fpath.is_file():
+                walked.append(fpath)
+    return walked
+
+
+def _fence_for_text(text: str, lang_hint: str) -> Tuple[str, str]:
+    max_ticks = 2
+    for m in re.finditer(r"`+", text):
+        max_ticks = max(max_ticks, len(m.group(0)))
+    fence = "`" * max(3, max_ticks + 1)
+    return fence, lang_hint
+
+
+def pack_context_paths(
+    paths: List[str],
+    *,
+    max_bytes: int = DEFAULT_MAX_CONTEXT_BYTES,
+) -> Tuple[str, Dict[str, Any]]:
+    """Pack local files/directories into markdown context while skipping binaries & secrets."""
+    budget = max(1024, min(int(max_bytes), HARD_MAX_CONTEXT_BYTES))
+    seen: set[Path] = set()
+    candidates: List[Tuple[Path, str]] = []
+    skipped: List[Dict[str, str]] = []
+
+    for raw in paths:
+        if not str(raw).strip():
+            continue
+        expanded = Path(os.path.expanduser(str(raw))).resolve()
+        if not expanded.exists():
+            skipped.append({"path": str(raw), "reason": "not_found"})
+            continue
+        if expanded.is_file():
+            if expanded not in seen:
+                seen.add(expanded)
+                candidates.append((expanded, str(raw)))
+        elif expanded.is_dir():
+            for fpath in _collect_dir_files(expanded):
+                if fpath not in seen:
+                    seen.add(fpath)
+                    try:
+                        disp = f"{expanded.name}/{fpath.relative_to(expanded)}"
+                    except ValueError:
+                        disp = str(fpath)
+                    candidates.append((fpath, disp))
+        else:
+            skipped.append({"path": str(raw), "reason": "unsupported_type"})
+
+    blocks: List[str] = []
+    included: List[Dict[str, Any]] = []
+    total_bytes = 0
+    truncated = False
+    skipped_for_budget = 0
+
+    for idx, (fpath, disp) in enumerate(candidates):
+        if _is_sensitive_filename(fpath):
+            skipped.append({"path": disp, "reason": "sensitive"})
+            continue
+        if _is_binary_file(fpath):
+            skipped.append({"path": disp, "reason": "binary"})
+            continue
+        try:
+            raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:
+            skipped.append({"path": disp, "reason": f"read_error:{type(exc).__name__}"})
+            continue
+
+        file_truncated = False
+        encoded = raw_text.encode("utf-8")
+        if len(encoded) > MAX_SINGLE_CONTEXT_FILE_BYTES:
+            raw_text = encoded[:MAX_SINGLE_CONTEXT_FILE_BYTES].decode("utf-8", errors="ignore") + "\n... [file truncated]"
+            file_truncated = True
+
+        lang_ext = fpath.suffix.lstrip(".").lower()
+        fence, lang_tag = _fence_for_text(raw_text, lang_ext)
+        block = f"### File: `{disp}`\n{fence}{lang_tag}\n{raw_text.rstrip()}\n{fence}\n"
+        block_bytes = len(block.encode("utf-8"))
+
+        if total_bytes + block_bytes > budget:
+            truncated = True
+            skipped_for_budget = len(candidates) - idx
+            skipped.append({"path": disp, "reason": "budget_exceeded"})
+            break
+
+        blocks.append(block)
+        total_bytes += block_bytes
+        included.append({"path": disp, "bytes": block_bytes, "truncated": file_truncated})
+
+    summary: Dict[str, Any] = {
+        "included_files": included,
+        "included_count": len(included),
+        "skipped_files": skipped[:30],
+        "skipped_count": len(skipped),
+        "total_bytes": total_bytes,
+        "max_bytes": budget,
+        "truncated": truncated,
+        "remaining_after_budget": skipped_for_budget,
+    }
+    return "\n".join(blocks).strip(), summary
+
+
+def compose_chat_prompt(
+    prompt: str,
+    context_paths: Optional[List[str]],
+    max_context_bytes: int = DEFAULT_MAX_CONTEXT_BYTES,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    clean_paths = [str(p) for p in (context_paths or []) if str(p).strip()]
+    if not clean_paths:
+        return prompt, None
+    packed_md, summary = pack_context_paths(clean_paths, max_bytes=max_context_bytes)
+    if not summary["included_files"]:
+        raise DelegateError(
+            "No readable non-sensitive text files found in context_paths.",
+            code="CONTEXT_EMPTY",
+            details=summary,
+        )
+    header = (
+        f"[Local Context Attached ({summary['included_count']} file(s), "
+        f"{summary['total_bytes']} bytes, read-only snapshot)]"
+    )
+    combined = f"{header}\n\n{packed_md}\n\n---\n\n{prompt.strip()}"
+    return combined, summary
+
+
+def _read_sessions_store() -> Dict[str, Any]:
+    if not SESSIONS_FILE.exists():
+        return {"version": 1, "sessions": {}}
+    try:
+        data = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+            return {"version": int(data.get("version", 1)), "sessions": data["sessions"]}
+    except Exception:
+        pass
+    return {"version": 1, "sessions": {}}
+
+
+def _write_sessions_store(data: Dict[str, Any]) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = SESSIONS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(SESSIONS_FILE)
+
+
+def get_session_binding(session_key: str) -> Optional[Dict[str, Any]]:
+    store = _read_sessions_store()
+    entry = store["sessions"].get(session_key)
+    return dict(entry) if isinstance(entry, dict) else None
+
+
+def upsert_session_binding(
+    session_key: str,
+    *,
+    conversation_id: Optional[str],
+    title: str,
+    job_id: str,
+    reset_turns: bool = False,
+) -> Dict[str, Any]:
+    store = _read_sessions_store()
+    existing = store["sessions"].get(session_key)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if not isinstance(existing, dict):
+        existing = {"created_at": now_iso, "turns": 0, "conversation_id": "", "title": ""}
+
+    new_turns = 1 if reset_turns else int(existing.get("turns", 0)) + 1
+    clean_conv_id = str(conversation_id or "").strip() or str(existing.get("conversation_id") or "").strip()
+    clean_title = str(title or "").strip() or str(existing.get("title") or "").strip()
+    entry: Dict[str, Any] = {
+        "session_key": session_key,
+        "conversation_id": clean_conv_id,
+        "title": clean_title,
+        "turns": new_turns,
+        "created_at": existing.get("created_at", now_iso),
+        "updated_at": now_iso,
+        "last_job_id": job_id,
+    }
+    store["sessions"][session_key] = entry
+    _write_sessions_store(store)
+    return entry
+
+
+def list_session_bindings() -> Dict[str, Any]:
+    store = _read_sessions_store()
+    return {"sessions_file": str(SESSIONS_FILE), "count": len(store["sessions"]), "sessions": store["sessions"]}
 
 
 def _read_chat_state() -> Dict[str, Any]:
     if not CHAT_STATE_FILE.exists():
-        return {"turn_count": 0, "last_completed_ts": 0.0}
+        return {"last_completed_ts": 0.0}
     try:
         data = json.loads(CHAT_STATE_FILE.read_text(encoding="utf-8"))
-        return {
-            "turn_count": int(data.get("turn_count", 0)),
-            "last_completed_ts": float(data.get("last_completed_ts", 0.0)),
-        }
+        return {"last_completed_ts": float(data.get("last_completed_ts", 0.0))}
     except Exception:
-        return {"turn_count": 0, "last_completed_ts": 0.0}
+        return {"last_completed_ts": 0.0}
 
 
-def _write_chat_state(turn_count: int, last_completed_ts: float) -> None:
+def _write_chat_state(last_completed_ts: float) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    CHAT_STATE_FILE.write_text(
-        json.dumps(
-            {"turn_count": turn_count, "last_completed_ts": last_completed_ts},
-            ensure_ascii=False,
-            indent=2,
-        ),
+    tmp = CHAT_STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps({"last_completed_ts": last_completed_ts}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    tmp.replace(CHAT_STATE_FILE)
 
 
 def _enforce_chat_cooldown() -> None:
@@ -1213,9 +1569,18 @@ def _enforce_chat_cooldown() -> None:
 
 
 def _is_copy_button(el: Dict[str, Any]) -> bool:
+    if el.get("role") != "AXButton":
+        return False
     aid = str(el.get("automation_id") or el.get("identifier") or "")
     lbl = str(el.get("label") or "")
     return aid in COPY_BTN_IDS or lbl in COPY_BTN_LABELS
+
+
+def _clean_ax_reply_text(text: str) -> str:
+    cleaned = text.replace("\ufffc", "")
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def _extract_latest_chat_reply(
@@ -1292,7 +1657,7 @@ def _extract_latest_chat_reply(
         if lbl in INPUT_TEXTAREA_LABELS or desc in INPUT_TEXTAREA_LABELS:
             continue
 
-        text = (lbl or desc or val).strip()
+        text = _clean_ax_reply_text(lbl or desc or val)
         if not text:
             continue
         if text == "info" or any(text.startswith(p) for p in DISCLAIMER_PREFIXES):
@@ -1302,7 +1667,7 @@ def _extract_latest_chat_reply(
 
     if collected:
         collected.reverse()
-        return "\n\n".join(collected).strip()
+        return _clean_ax_reply_text("\n\n".join(collected))
 
     # Fallback to observations vertically positioned between user heading and copy button
     if observations:
@@ -1315,18 +1680,27 @@ def _extract_latest_chat_reply(
             oy = float(frame.get("y", 0.0))
             if ox < 300 or oy <= min_y or oy >= max_y:
                 continue
-            txt = str(ob.get("label") or ob.get("value") or "").strip()
+            txt = _clean_ax_reply_text(str(ob.get("label") or ob.get("value") or ""))
             if not txt or txt == "info" or any(txt.startswith(p) for p in DISCLAIMER_PREFIXES):
                 continue
             if not obs_texts or txt != obs_texts[-1]:
                 obs_texts.append(txt)
         if obs_texts:
-            return "\n\n".join(obs_texts).strip()
+            return _clean_ax_reply_text("\n\n".join(obs_texts))
 
     return ""
 
 
-def _build_chat_dispatch_js(pid: int, wid: int, prompt: str, force_new_chat: bool, target_model: Optional[str]) -> str:
+def _build_chat_dispatch_js(
+    pid: int,
+    wid: int,
+    prompt: str,
+    *,
+    force_new_chat: bool,
+    target_model: Optional[str],
+    bound_conversation_id: Optional[str],
+    bound_title: Optional[str],
+) -> str:
     payload = json.dumps(
         {
             "pid": pid,
@@ -1334,16 +1708,19 @@ def _build_chat_dispatch_js(pid: int, wid: int, prompt: str, force_new_chat: boo
             "prompt": prompt,
             "forceNewChat": force_new_chat,
             "targetModel": target_model or "",
+            "boundConvId": bound_conversation_id or "",
+            "boundTitle": bound_title or "",
+            "ui": UI_ADAPTER,
         },
         ensure_ascii=False,
     )
     return f"""
 const cfg = {payload};
-const {{ pid, wid, prompt, forceNewChat, targetModel }} = cfg;
+const {{ pid, wid, prompt, forceNewChat, targetModel, boundConvId, boundTitle, ui }} = cfg;
 const t0 = Date.now();
 
-async function getEls(maxDepth = 16, maxEls = 450) {{
-  return await cua.call("get_window_state", {{
+async function getEls(maxDepth = 16, maxEls = 450, query = null) {{
+  const args = {{
     pid, window_id: wid,
     include_accessibility_tree: true,
     include_screenshot: false,
@@ -1351,13 +1728,19 @@ async function getEls(maxDepth = 16, maxEls = 450) {{
     max_elements: maxEls,
     timeout_ms: 5000,
     tree_format: "elements"
-  }});
+  }};
+  if (query) args.query = query;
+  return await cua.call("get_window_state", args);
+}}
+
+function elId(el) {{
+  return String(el.automation_id || el.identifier || "");
 }}
 
 function findBy(els, {{roles, ids, labels}}) {{
   return els.find(el => {{
     if (roles && !roles.includes(el.role)) return false;
-    const aid = String(el.automation_id || el.identifier || "");
+    const aid = elId(el);
     const lbl = String(el.label || "");
     const desc = String(el.description || "");
     const title = String(el.title || "");
@@ -1367,9 +1750,19 @@ function findBy(els, {{roles, ids, labels}}) {{
   }});
 }}
 
+function isCopyBtn(el) {{
+  if (el.role !== "AXButton") return false;
+  return ui.copy_btn_ids.includes(elId(el)) || ui.copy_btn_labels.includes(String(el.label || ""));
+}}
+
+function detectTaskUi(els, inputTa) {{
+  if (findBy(els, {{roles: ["AXButton"], ids: ui.task_ui_ids, labels: ui.task_ui_labels}})) return true;
+  if (inputTa && ui.task_input_labels.includes(String(inputTa.label || ""))) return true;
+  return false;
+}}
+
 function findInputArea(els) {{
-  const inputLabels = ["问问 Gemini", "Ask Gemini", "分配任务", "接下来做什么？"];
-  const byLbl = els.find(e => e.role === "AXTextArea" && (inputLabels.includes(String(e.label || "")) || inputLabels.includes(String(e.description || ""))));
+  const byLbl = els.find(e => e.role === "AXTextArea" && (ui.input_textarea_labels.includes(String(e.label || "")) || ui.input_textarea_labels.includes(String(e.description || ""))));
   if (byLbl) return byLbl;
   const scrollArea = els.find(e => e.role === "AXScrollArea");
   if (scrollArea) {{
@@ -1379,45 +1772,148 @@ function findInputArea(els) {{
   return els.find(e => e.role === "AXTextArea");
 }}
 
+function findSidebarConvs(els) {{
+  const out = [];
+  for (const el of els) {{
+    if (el.role !== "AXButton") continue;
+    const aid = elId(el);
+    if (!aid.startsWith(ui.conversation_id_prefix)) continue;
+    out.push({{
+      el,
+      convId: aid.slice(ui.conversation_id_prefix.length),
+      title: String(el.label || el.title || ""),
+      selected: el.selected === true
+    }});
+  }}
+  return out;
+}}
+
+function windowMatchesTitle(winTitle, savedTitle) {{
+  if (!winTitle || !savedTitle || savedTitle === "Gemini") return false;
+  if (winTitle === savedTitle) return true;
+  if (savedTitle.startsWith("Gemini - ")) return winTitle === savedTitle;
+  return winTitle === ("Gemini - " + savedTitle) || winTitle.endsWith(savedTitle);
+}}
+
 let st = await getEls();
 let els = st.elements || [];
 let inputTa = findInputArea(els);
-const hasTaskUi = (
-  !!findBy(els, {{roles: ["AXButton"], ids: ["floating_work_pane_button"], labels: ["文件夹", "Folders", "移除", "Remove"]}}) ||
-  (inputTa && ["分配任务", "接下来做什么？"].includes(String(inputTa.label || "")))
-);
+let convs = findSidebarConvs(els);
+const initialSidebarOpen = !!findBy(els, {{roles: ["AXButton"], labels: ui.new_chat_labels}}) || els.some(e => e.role === "AXOutline") || convs.length > 0;
 
-let startedNewChat = false;
-if (forceNewChat || hasTaskUi || !inputTa) {{
-  let newChatBtn = findBy(els, {{roles: ["AXButton"], labels: ["发起新对话", "New chat", "New Chat"]}});
-  let sbToggle = findBy(els, {{roles: ["AXButton"], ids: ["sidebar_toggle"], labels: ["打开/关闭边栏", "Toggle Sidebar", "Show Sidebar", "Hide Sidebar"]}});
-  const sidebarWasOpen = !!newChatBtn;
-  if (!newChatBtn && sbToggle) {{
-    await cua.call("click", {{pid, window_id: wid, element_token: sbToggle.element_token, delivery_mode: "background"}});
-    await cua.sleep(300);
-    st = await getEls();
-    els = st.elements || [];
-    newChatBtn = findBy(els, {{roles: ["AXButton"], labels: ["发起新对话", "New chat", "New Chat"]}});
-    sbToggle = findBy(els, {{roles: ["AXButton"], ids: ["sidebar_toggle"], labels: ["打开/关闭边栏", "Toggle Sidebar", "Show Sidebar", "Hide Sidebar"]}});
-  }}
-  if (!newChatBtn) throw new Error("NEW_CHAT_BTN_MISSING");
-  await cua.call("click", {{pid, window_id: wid, element_token: newChatBtn.element_token, delivery_mode: "background"}});
-  await cua.sleep(300);
-  startedNewChat = true;
+function isSidebarOpenNow(curEls) {{
+  return !!findBy(curEls, {{roles: ["AXButton"], labels: ui.new_chat_labels}}) || curEls.some(e => e.role === "AXOutline") || findSidebarConvs(curEls).length > 0;
+}}
 
-  if (!sidebarWasOpen && sbToggle) {{
-    st = await getEls();
-    const sb2 = findBy(st.elements || [], {{roles: ["AXButton"], ids: ["sidebar_toggle"], labels: ["打开/关闭边栏", "Toggle Sidebar", "Show Sidebar", "Hide Sidebar"]}});
-    if (sb2) {{
-      await cua.call("click", {{pid, window_id: wid, element_token: sb2.element_token, delivery_mode: "background"}});
-      await cua.sleep(250);
-    }}
-  }}
+async function ensureSidebarOpen() {{
+  if (isSidebarOpenNow(els)) return;
+  const sbToggle = findBy(els, {{roles: ["AXButton"], ids: ui.sidebar_toggle_ids, labels: ui.sidebar_toggle_labels}});
+  if (!sbToggle) throw new Error("UI_ELEMENT_MISSING");
+  await cua.call("click", {{pid, window_id: wid, element_token: sbToggle.element_token, delivery_mode: "background"}});
+  await cua.sleep(320);
   st = await getEls();
   els = st.elements || [];
 }}
 
-const askBtn = findBy(els, {{roles: ["AXButton"], ids: ["chat-input-mode-ask"], labels: ["对话", "Ask", "Chat"]}});
+async function restoreSidebarIfNeeded() {{
+  if (initialSidebarOpen || !isSidebarOpenNow(els)) return;
+  const sbToggle = findBy(els, {{roles: ["AXButton"], ids: ui.sidebar_toggle_ids, labels: ui.sidebar_toggle_labels}});
+  if (sbToggle) {{
+    await cua.call("click", {{pid, window_id: wid, element_token: sbToggle.element_token, delivery_mode: "background"}});
+    await cua.sleep(250);
+    st = await getEls();
+    els = st.elements || [];
+  }}
+}}
+
+async function openNewChat() {{
+  await ensureSidebarOpen();
+  const newChatBtn = findBy(els, {{roles: ["AXButton"], labels: ui.new_chat_labels}});
+  if (!newChatBtn) throw new Error("NEW_CHAT_BTN_MISSING");
+  await cua.call("click", {{pid, window_id: wid, element_token: newChatBtn.element_token, delivery_mode: "background"}});
+  await cua.sleep(350);
+  st = await getEls();
+  els = st.elements || [];
+  await restoreSidebarIfNeeded();
+}}
+
+let startedNewChat = false;
+let switchedSession = false;
+let sessionResetReason = "";
+
+const winEl0 = els.find(e => e.role === "AXWindow");
+const winTitle0 = winEl0 ? String(winEl0.title || winEl0.label || "") : "";
+const selectedConv0 = convs.find(c => c.selected);
+const currentConvId0 = selectedConv0 ? selectedConv0.convId : "";
+let hasTaskUi = detectTaskUi(els, inputTa);
+
+async function clickSidebarConv(targetConv) {{
+  const parentRow = els.find(e => e.element_index === targetConv.el.parent_index && e.role === "AXRow");
+  if (parentRow) {{
+    try {{
+      await cua.call("click", {{pid, window_id: wid, element_token: parentRow.element_token, delivery_mode: "background", post_action_wait: "none"}});
+    }} catch (err) {{
+      // SwiftUI NSOutlineView keeps AXRow.selected=false while updating child AXButton.selected=true.
+    }}
+    await cua.sleep(400);
+    st = await getEls();
+    els = st.elements || [];
+    if (findSidebarConvs(els).some(c => c.convId === targetConv.convId && c.selected)) {{
+      return;
+    }}
+  }}
+  const targetConv2 = findSidebarConvs(els).find(c => c.convId === targetConv.convId);
+  if (targetConv2) {{
+    try {{
+      await cua.call("click", {{pid, window_id: wid, element_token: targetConv2.el.element_token, delivery_mode: "background"}});
+    }} catch (err) {{
+    }}
+    await cua.sleep(400);
+    st = await getEls();
+    els = st.elements || [];
+    if (findSidebarConvs(els).some(c => c.convId === targetConv.convId && c.selected)) {{
+      return;
+    }}
+  }}
+  throw new Error("SESSION_SWITCH_FAILED");
+}}
+
+if (forceNewChat || !boundConvId) {{
+  await openNewChat();
+  startedNewChat = true;
+  sessionResetReason = forceNewChat ? "explicit_new_chat" : "first_session_bind";
+}} else if (currentConvId0 === boundConvId && !hasTaskUi) {{
+  switchedSession = false;
+}} else if (!convs.length && windowMatchesTitle(winTitle0, boundTitle) && !hasTaskUi) {{
+  switchedSession = false;
+}} else {{
+  await ensureSidebarOpen();
+  convs = findSidebarConvs(els);
+  const targetConv = convs.find(c => c.convId === boundConvId);
+  if (targetConv) {{
+    if (!targetConv.selected) {{
+      await clickSidebarConv(targetConv);
+      switchedSession = true;
+    }}
+    st = await getEls();
+    els = st.elements || [];
+    await restoreSidebarIfNeeded();
+    inputTa = findInputArea(els);
+    hasTaskUi = detectTaskUi(els, inputTa);
+    if (hasTaskUi) {{
+      await openNewChat();
+      startedNewChat = true;
+      switchedSession = false;
+      sessionResetReason = "bound_was_task_ui";
+    }}
+  }} else {{
+    await openNewChat();
+    startedNewChat = true;
+    sessionResetReason = "bound_conversation_not_found";
+  }}
+}}
+
+const askBtn = findBy(els, {{roles: ["AXButton"], ids: ui.ask_mode_ids, labels: ui.ask_mode_labels}});
 if (askBtn && askBtn.selected !== true) {{
   await cua.call("click", {{pid, window_id: wid, element_token: askBtn.element_token, delivery_mode: "background"}});
   await cua.sleep(250);
@@ -1425,7 +1921,7 @@ if (askBtn && askBtn.selected !== true) {{
   els = st.elements || [];
 }}
 
-let modelBtn = findBy(els, {{roles: ["AXButton"], ids: ["tab_stop_model_selector"]}});
+let modelBtn = findBy(els, {{roles: ["AXButton"], ids: ui.model_btn_ids}});
 let activeModel = modelBtn ? String(modelBtn.label || "") : "";
 if (targetModel && modelBtn && !activeModel.toLowerCase().includes(targetModel.toLowerCase())) {{
   for (let attempt = 0; attempt < 6; attempt++) {{
@@ -1434,49 +1930,77 @@ if (targetModel && modelBtn && !activeModel.toLowerCase().includes(targetModel.t
     await cua.sleep(250);
     st = await getEls();
     els = st.elements || [];
-    modelBtn = findBy(els, {{roles: ["AXButton"], ids: ["tab_stop_model_selector"]}});
+    modelBtn = findBy(els, {{roles: ["AXButton"], ids: ui.model_btn_ids}});
     activeModel = modelBtn ? String(modelBtn.label || "") : "";
     if (activeModel.toLowerCase().includes(targetModel.toLowerCase())) break;
   }}
 }}
 
-const beforeCopyCount = els.filter(e => String(e.automation_id || e.identifier || "") === "copy-button" || ["复制回答", "Copy response", "Copy"].includes(String(e.label || ""))).length;
+const beforeCopyCount = els.filter(isCopyBtn).length;
 inputTa = findInputArea(els);
 if (!inputTa) throw new Error("TEXTAREA_MISSING");
 
 await cua.call("type_text", {{pid, window_id: wid, element_token: inputTa.element_token, text: prompt, delivery_mode: "background"}});
-await cua.sleep(200);
+await cua.sleep(250);
 
-st = await getEls();
+st = await getEls(16, 250, ui.send_btn_ids.concat(ui.send_btn_labels).concat(["AXWindow"]).join("|"));
 els = st.elements || [];
-const sendBtn = findBy(els, {{roles: ["AXButton"], ids: ["send_button"], labels: ["提交", "发送", "Submit", "Send"]}});
+let sendBtn = findBy(els, {{roles: ["AXButton"], ids: ui.send_btn_ids, labels: ui.send_btn_labels}});
+if (!sendBtn) {{
+  await cua.sleep(300);
+  st = await getEls(16, 450);
+  els = st.elements || [];
+  sendBtn = findBy(els, {{roles: ["AXButton"], ids: ui.send_btn_ids, labels: ui.send_btn_labels}});
+}}
 if (!sendBtn) throw new Error("SEND_BTN_MISSING");
 await cua.call("click", {{pid, window_id: wid, element_token: sendBtn.element_token, delivery_mode: "background"}});
 const dispatchMs = Date.now() - t0;
 
 const winEl = els.find(e => e.role === "AXWindow");
 const windowTitle = winEl ? String(winEl.title || winEl.label || "") : "";
+const finalSelected = findSidebarConvs(els).find(c => c.selected);
 
 return {{
   dispatch_ms: dispatchMs,
   before_copy_count: beforeCopyCount,
   started_new_chat: startedNewChat,
+  switched_session: switchedSession,
+  session_reset_reason: sessionResetReason,
   active_model: activeModel,
-  window_title: windowTitle
+  window_title: windowTitle,
+  current_conversation_id: finalSelected ? finalSelected.convId : (switchedSession || !startedNewChat ? boundConvId : ""),
+  sidebar_was_open: initialSidebarOpen
 }};
 """
 
 
-def _build_chat_wait_js(pid: int, wid: int, before_copy_count: int, chunk_ms: int) -> str:
+def _build_chat_wait_js(
+    pid: int,
+    wid: int,
+    before_copy_count: int,
+    chunk_ms: int,
+    *,
+    need_conv_capture: bool,
+) -> str:
     iters = max(1, int(chunk_ms // 250))
+    cfg_json = json.dumps(
+        {
+            "pid": pid,
+            "wid": wid,
+            "targetCopies": before_copy_count + 1,
+            "maxIters": iters,
+            "needConvCapture": need_conv_capture,
+            "ui": UI_ADAPTER,
+        },
+        ensure_ascii=False,
+    )
     return f"""
-const pid = {pid};
-const wid = {wid};
-const targetCopies = {before_copy_count + 1};
-const maxIters = {iters};
+const cfg = {cfg_json};
+const {{ pid, wid, targetCopies, maxIters, needConvCapture, ui }} = cfg;
+const targetQuery = ui.stop_btn_ids.concat(ui.stop_btn_labels).concat(ui.copy_btn_ids).concat(ui.copy_btn_labels).join("|");
 
-async function getEls(maxDepth = 16, maxEls = 500) {{
-  return await cua.call("get_window_state", {{
+async function getEls(maxDepth = 16, maxEls = 500, query = null) {{
+  const args = {{
     pid, window_id: wid,
     include_accessibility_tree: true,
     include_screenshot: false,
@@ -1484,35 +2008,176 @@ async function getEls(maxDepth = 16, maxEls = 500) {{
     max_elements: maxEls,
     timeout_ms: 5000,
     tree_format: "elements"
-  }});
+  }};
+  if (query) args.query = query;
+  return await cua.call("get_window_state", args);
 }}
+
+function elId(el) {{
+  return String(el.automation_id || el.identifier || "");
+}}
+
+function isStopBtn(el) {{
+  if (el.role !== "AXButton") return false;
+  return ui.stop_btn_ids.includes(elId(el)) || ui.stop_btn_labels.includes(String(el.label || ""));
+}}
+
+function isCopyBtn(el) {{
+  if (el.role !== "AXButton") return false;
+  return ui.copy_btn_ids.includes(elId(el)) || ui.copy_btn_labels.includes(String(el.label || ""));
+}}
+
+function findSidebarConvs(els) {{
+  const out = [];
+  for (const el of els) {{
+    if (el.role !== "AXButton") continue;
+    const aid = elId(el);
+    if (!aid.startsWith(ui.conversation_id_prefix)) continue;
+    out.push({{
+      convId: aid.slice(ui.conversation_id_prefix.length),
+      title: String(el.label || el.title || ""),
+      selected: el.selected === true
+    }});
+  }}
+  return out;
+}}
+
+function extractReplySig(els, obs) {{
+  const copyIdx = [];
+  for (let idx = 0; idx < els.length; idx++) {{
+    if (isCopyBtn(els[idx])) copyIdx.push(idx);
+  }}
+  if (!copyIdx.length) return {{ len: 0, key: "" }};
+  const lastIdx = copyIdx[copyIdx.length - 1];
+  const prevIdx = copyIdx.length >= 2 ? copyIdx[copyIdx.length - 2] : -1;
+  const parts = [];
+  for (let idx = lastIdx - 1; idx > prevIdx; idx--) {{
+    const el = els[idx];
+    const role = String(el.role || "");
+    const aid = elId(el);
+    if (role === "AXHeading" || aid.startsWith("userMessage.") || aid.startsWith("sidebar.")) break;
+    if (role === "AXButton" || role === "AXToolbar" || role === "AXMenuBar" || role === "AXMenuBarItem" || role === "AXRow") continue;
+    const frame = el.frame || {{}};
+    if (typeof frame.x === "number" && frame.x < 300) continue;
+    const t = String(el.label || el.description || el.value || "").replace(/\\ufffc/g, "").trim();
+    if (!t || t === "info" || ui.disclaimer_prefixes.some(p => t.startsWith(p))) continue;
+    parts.push(t);
+  }}
+  let joined = parts.reverse().join("\\n");
+  if (!joined && obs && obs.length) {{
+    joined = obs.map(o => String(o.label || o.value || "").trim()).filter(Boolean).join("\\n");
+  }}
+  return {{ len: joined.length, key: joined.length + ":" + joined.slice(-160) }};
+}}
+
+function findQuotaError(els) {{
+  const copyIdx = [];
+  for (let idx = 0; idx < els.length; idx++) {{
+    if (isCopyBtn(els[idx])) copyIdx.push(idx);
+  }}
+  const startIdx = copyIdx.length ? copyIdx[copyIdx.length - 1] + 1 : 0;
+  for (let idx = startIdx; idx < els.length; idx++) {{
+    const el = els[idx];
+    const role = String(el.role || "");
+    const aid = elId(el);
+    if (aid.startsWith("sidebar.")) continue;
+    const frame = el.frame || {{}};
+    if (typeof frame.x === "number" && frame.x < 300 && !["AXSheet", "AXDialog"].includes(role)) continue;
+    if (ui.input_textarea_labels.includes(String(el.label || ""))) continue;
+    const t = String(el.label || el.description || el.value || el.title || "").trim();
+    if (!t) continue;
+    const low = t.toLowerCase();
+    if (ui.quota_error_patterns.some(pat => low.includes(pat.toLowerCase()))) {{
+      return t.slice(0, 300);
+    }}
+  }}
+  return "";
+}}
+
+let state = "DISPATCHING";
+let stableChecks = 0;
 
 for (let i = 0; i < maxIters; i++) {{
   await cua.sleep(250);
-  const st = await getEls(16, 500);
+  const st = await getEls(18, 180, targetQuery);
   const els = st.elements || [];
-  const hasStop = els.some(e =>
-    String(e.automation_id || e.identifier || "") === "stop_button" ||
-    ["停止回答", "Stop", "Stop responding"].includes(String(e.label || ""))
-  );
-  const copyCount = els.filter(e =>
-    String(e.automation_id || e.identifier || "") === "copy-button" ||
-    ["复制回答", "Copy response", "Copy"].includes(String(e.label || ""))
-  ).length;
-  if (!hasStop && copyCount >= targetCopies) {{
-    await cua.sleep(250);
-    const finalSt = await getEls(22, 1500);
-    const winEl = (finalSt.elements || []).find(e => e.role === "AXWindow");
-    return {{
-      done: true,
-      copy_count: copyCount,
-      window_title: winEl ? String(winEl.title || winEl.label || "") : "",
-      elements: finalSt.elements || [],
-      observations: finalSt.observations || []
-    }};
+  const hasStop = els.some(isStopBtn);
+  const copyCount = els.filter(isCopyBtn).length;
+
+  if (hasStop) {{
+    state = "STREAMING";
+    stableChecks = 0;
+    continue;
+  }}
+
+  if (copyCount >= targetCopies) {{
+    state = "VERIFYING_STABLE";
+    const st1 = await getEls(22, 1500);
+    const els1 = st1.elements || [];
+    if (els1.some(isStopBtn)) {{
+      state = "STREAMING";
+      stableChecks = 0;
+      continue;
+    }}
+    const sig1 = extractReplySig(els1, st1.observations || []);
+    await cua.sleep(350);
+    const st2 = await getEls(22, 1500);
+    const els2 = st2.elements || [];
+    const stillHasStop = els2.some(isStopBtn);
+    const copyCount2 = els2.filter(isCopyBtn).length;
+    const sig2 = extractReplySig(els2, st2.observations || []);
+
+    if (!stillHasStop && copyCount2 >= targetCopies && sig2.len > 0 && (sig1.key === sig2.key || stableChecks >= 2)) {{
+      let convs = findSidebarConvs(els2);
+      let selConv = convs.find(c => c.selected);
+      if (!selConv && needConvCapture) {{
+        const sbBtn = els2.find(e => e.role === "AXButton" && (ui.sidebar_toggle_ids.includes(elId(e)) || ui.sidebar_toggle_labels.includes(String(e.label || ""))));
+        if (sbBtn) {{
+          await cua.call("click", {{pid, window_id: wid, element_token: sbBtn.element_token, delivery_mode: "background"}});
+          await cua.sleep(350);
+          const sbSt = await getEls(14, 300);
+          const sbEls = sbSt.elements || [];
+          selConv = findSidebarConvs(sbEls).find(c => c.selected);
+          const sbBtn2 = sbEls.find(e => e.role === "AXButton" && (ui.sidebar_toggle_ids.includes(elId(e)) || ui.sidebar_toggle_labels.includes(String(e.label || ""))));
+          if (sbBtn2) {{
+            await cua.call("click", {{pid, window_id: wid, element_token: sbBtn2.element_token, delivery_mode: "background"}});
+            await cua.sleep(200);
+          }}
+        }}
+      }}
+      const winEl = els2.find(e => e.role === "AXWindow");
+      return {{
+        done: true,
+        state: "DONE",
+        copy_count: copyCount2,
+        window_title: winEl ? String(winEl.title || winEl.label || "") : "",
+        conversation_id: selConv ? selConv.convId : "",
+        conversation_title: selConv ? selConv.title : "",
+        elements: els2,
+        observations: st2.observations || []
+      }};
+    }}
+    stableChecks += 1;
+    continue;
+  }}
+
+  if (i >= 8 && i % 10 === 8) {{
+    const stQ = await getEls(16, 400);
+    const elsQ = stQ.elements || [];
+    if (!elsQ.some(isStopBtn) && elsQ.filter(isCopyBtn).length < targetCopies) {{
+      const errTxt = findQuotaError(elsQ);
+      if (errTxt) {{
+        return {{
+          done: false,
+          state: "QUOTA_LIMITED",
+          error_code: "QUOTA_LIMITED",
+          error_text: errTxt
+        }};
+      }}
+    }}
   }}
 }}
-return {{ done: false }};
+return {{ done: false, state }};
 """
 
 
@@ -1525,25 +2190,69 @@ def wait_for_chat_job(job_id: str, *, timeout_sec: float = 180.0) -> Dict[str, A
     pid = int(meta["pid"])
     window_id = int(meta["window_id"])
     before_copy_count = int(meta.get("before_copy_count", 0))
+    need_conv_capture = (not bool(meta.get("bound_conversation_id"))) or bool(meta.get("started_new_chat"))
     deadline = time.monotonic() + timeout_sec
 
     while time.monotonic() < deadline:
         rem_ms = int(min(45000, max(2000, (deadline - time.monotonic()) * 1000)))
-        wait_script = _build_chat_wait_js(pid, window_id, before_copy_count, rem_ms)
+        wait_script = _build_chat_wait_js(
+            pid,
+            window_id,
+            before_copy_count,
+            rem_ms,
+            need_conv_capture=need_conv_capture,
+        )
         res = cua.call("run_script", {"script": wait_script, "timeout_ms": rem_ms + 15000, "max_calls": 450}, timeout=rem_ms / 1000.0 + 20.0)
         val = res.get("value") if isinstance(res, dict) else None
+        if isinstance(val, dict) and val.get("error_code") == "QUOTA_LIMITED":
+            now_ts = time.time()
+            guidance = (
+                "Gemini.app web/Pro quota or rate limit reached. "
+                "Do not auto-retry in a loop; switch back to your primary model (codex/dsh) or notify the user."
+            )
+            meta["status"] = "quota_limited"
+            meta["code"] = "QUOTA_LIMITED"
+            meta["final_state"] = "QUOTA_LIMITED"
+            meta["elapsed_sec"] = round(now_ts - float(meta.get("created_ts", now_ts)), 2)
+            meta["error"] = val.get("error_text", "")
+            meta["retryable"] = False
+            meta["guidance"] = guidance
+            save_job(meta)
+            raise DelegateError(
+                f"Gemini.app quota or rate limit detected: {val.get('error_text', '')}",
+                code="QUOTA_LIMITED",
+                details={
+                    "job_id": job_id,
+                    "retryable": False,
+                    "error_text": val.get("error_text", ""),
+                    "guidance": guidance,
+                },
+            )
         if isinstance(val, dict) and val.get("done"):
             reply_text = _extract_latest_chat_reply(val.get("elements") or [], val.get("observations") or [])
             now_ts = time.time()
-            chat_state = _read_chat_state()
-            new_turns = 1 if meta.get("started_new_chat") else int(chat_state.get("turn_count", 0)) + 1
-            _write_chat_state(new_turns, now_ts)
+            _write_chat_state(now_ts)
+
+            session_key = str(meta.get("session_key") or f"{meta.get('caller', 'cli')}:default")
+            conv_id = str(val.get("conversation_id") or meta.get("bound_conversation_id") or "").strip()
+            win_title = str(val.get("window_title") or meta.get("window_title") or "")
+            conv_title = str(val.get("conversation_title") or win_title)
+            binding = upsert_session_binding(
+                session_key,
+                conversation_id=conv_id,
+                title=conv_title,
+                job_id=job_id,
+                reset_turns=bool(meta.get("started_new_chat")),
+            )
 
             meta["status"] = "completed"
+            meta["final_state"] = val.get("state", "DONE")
             meta["completed_at"] = datetime.now(timezone.utc).isoformat()
             meta["elapsed_sec"] = round(now_ts - float(meta.get("created_ts", now_ts)), 2)
-            meta["turn_count"] = new_turns
-            meta["window_title"] = val.get("window_title") or meta.get("window_title", "")
+            meta["session_key"] = session_key
+            meta["conversation_id"] = binding.get("conversation_id", "")
+            meta["turn_count"] = binding.get("turns", 1)
+            meta["window_title"] = win_title
             meta["content"] = reply_text
             meta["preview"] = reply_text[:500]
             save_job(meta)
@@ -1562,23 +2271,38 @@ def dispatch_chat(
     *,
     prompt: str,
     new_chat: bool = False,
+    session_key: Optional[str] = None,
+    context_paths: Optional[List[str]] = None,
+    max_context_bytes: int = DEFAULT_MAX_CONTEXT_BYTES,
     model: Optional[str] = None,
     caller: str = "cli",
     timeout_sec: float = 180.0,
     wait: bool = True,
 ) -> Dict[str, Any]:
-    """Fast 100% background Chat Mode dispatch via single run_script (zero focus steal, zero clipboard)."""
+    """Fast 100% background Chat Mode dispatch via single run_script (session-bound, zero focus steal, zero clipboard)."""
     t_start = time.time()
     job_id = make_job_id()
+    effective_session_key = (session_key or "").strip() or f"{caller}:default"
+    final_prompt, context_summary = compose_chat_prompt(prompt, context_paths, max_context_bytes=max_context_bytes)
+    binding = None if new_chat else get_session_binding(effective_session_key)
+    bound_conv_id = str((binding or {}).get("conversation_id") or "").strip() or None
+    bound_title = str((binding or {}).get("title") or "").strip() or None
+
     pid, window_id, _ = cua.find_gemini_window()
 
     with dispatch_lock():
         _enforce_chat_cooldown()
-        chat_state = _read_chat_state()
-        force_new = bool(new_chat) or int(chat_state.get("turn_count", 0)) >= CHAT_MAX_TURNS
-        script = _build_chat_dispatch_js(pid, window_id, prompt, force_new, model)
+        script = _build_chat_dispatch_js(
+            pid,
+            window_id,
+            final_prompt,
+            force_new_chat=bool(new_chat),
+            target_model=model,
+            bound_conversation_id=bound_conv_id,
+            bound_title=bound_title,
+        )
         try:
-            res = cua.call("run_script", {"script": script, "timeout_ms": 30000, "max_calls": 100}, timeout=35.0)
+            res = cua.call("run_script", {"script": script, "timeout_ms": 35000, "max_calls": 120}, timeout=40.0)
         except DelegateError as exc:
             exc.details["retryable"] = False
             exc.details["guidance"] = "Chat dispatch failed. Do not auto-retry in a loop; report the error to the user."
@@ -1592,11 +2316,14 @@ def dispatch_chat(
             details={"retryable": False, "guidance": "Do not auto-retry in a loop."},
         )
 
+    effective_bound_id = "" if val.get("started_new_chat") else str(val.get("current_conversation_id") or bound_conv_id or "")
     meta: Dict[str, Any] = {
         "job_id": job_id,
         "mode": "chat",
         "status": "running",
         "caller": caller,
+        "session_key": effective_session_key,
+        "bound_conversation_id": effective_bound_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "created_ts": t_start,
         "pid": pid,
@@ -1604,8 +2331,11 @@ def dispatch_chat(
         "dispatch_ms": val.get("dispatch_ms"),
         "before_copy_count": int(val.get("before_copy_count", 0)),
         "started_new_chat": bool(val.get("started_new_chat", False)),
+        "switched_session": bool(val.get("switched_session", False)),
+        "session_reset_reason": str(val.get("session_reset_reason") or ""),
         "active_model": val.get("active_model", ""),
         "window_title": val.get("window_title", ""),
+        "context_summary": context_summary,
         "retryable": False,
     }
     save_job(meta)
@@ -1735,18 +2465,64 @@ def read_job_result(job_id: str) -> Dict[str, Any]:
     return info
 
 
+def run_contract_check(cua: CuaClient, pid: int, wid: int) -> Dict[str, Any]:
+    app_version = get_gemini_app_version()
+    version_matched = app_version == TESTED_GEMINI_APP_VERSION
+    try:
+        st = cua.get_elements(pid, wid, max_depth=16, max_elements=400, timeout_ms=5000)
+        els = st.get("elements") or []
+    except Exception as exc:
+        return {
+            "gemini_app_version": app_version,
+            "tested_version": TESTED_GEMINI_APP_VERSION,
+            "version_matched": version_matched,
+            "checks": {},
+            "ok": False,
+            "error": str(exc),
+        }
+
+    checks = {
+        "window": find_element(els, roles=("AXWindow",)) is not None,
+        "sidebar_or_new_chat": (
+            find_element(els, roles=("AXButton",), ids=SIDEBAR_TOGGLE_IDS, labels=SIDEBAR_TOGGLE_LABELS) is not None
+            or find_element(els, roles=("AXButton",), labels=NEW_CHAT_LABELS) is not None
+        ),
+        "input_textarea": find_element(els, roles=("AXTextArea",)) is not None,
+        "model_selector": find_element(els, roles=("AXButton",), ids=MODEL_BTN_IDS) is not None,
+        "mode_control_or_active_chat": (
+            find_element(els, roles=("AXButton",), ids=ASK_MODE_IDS, labels=ASK_MODE_LABELS) is not None
+            or find_element(els, roles=("AXButton",), ids=TASK_MODE_IDS, labels=TASK_MODE_LABELS) is not None
+            or any(_is_copy_button(e) for e in els)
+        ),
+    }
+    return {
+        "gemini_app_version": app_version,
+        "tested_version": TESTED_GEMINI_APP_VERSION,
+        "version_matched": version_matched,
+        "checks": checks,
+        "ok": all(checks.values()),
+    }
+
+
 def run_doctor(cua: CuaClient) -> Dict[str, Any]:
     next_steps: List[str] = []
     cached_folders = _read_cached_folders()
+    sessions_info = list_session_bindings()
+    app_version = get_gemini_app_version()
     report: Dict[str, Any] = {
         "version": __version__,
         "cua_driver_bin": cua.binary,
         "cua_driver_found": bool(cua.binary),
         "gemini_app_installed": GEMINI_APP_BUNDLE.exists(),
+        "gemini_app_version": app_version,
+        "tested_gemini_app_version": TESTED_GEMINI_APP_VERSION,
         "default_handoff_root": str(choose_default_handoff_root(cached_folders)),
         "jobs_dir": str(JOBS_DIR),
         "lock_file": str(LOCK_FILE),
+        "sessions_file": sessions_info["sessions_file"],
+        "sessions_count": sessions_info["count"],
         "gemini_window": None,
+        "ui_contract": None,
         "cached_folders_count": len(cached_folders),
         "cached_folders": [f["path"] for f in cached_folders],
         "ok": False,
@@ -1768,7 +2544,18 @@ def run_doctor(cua: CuaClient) -> Dict[str, Any]:
                 "on_current_space": win.get("on_current_space"),
                 "is_on_screen": win.get("is_on_screen"),
             }
-            report["ok"] = True
+            contract = run_contract_check(cua, pid, wid)
+            report["ui_contract"] = contract
+            if not contract.get("version_matched"):
+                next_steps.append(
+                    f"Gemini.app version ({app_version}) differs from tested UI adapter version ({TESTED_GEMINI_APP_VERSION}); verify UI contract."
+                )
+            if contract.get("ok"):
+                report["ok"] = True
+            else:
+                failed = [k for k, v in (contract.get("checks") or {}).items() if not v]
+                report["error"] = f"UI contract check failed: {failed or contract.get('error')}"
+                next_steps.append("Switch Gemini.app to its main Chat/Task view and re-run `gemini-app-delegate doctor`.")
         except DelegateError as exc:
             report["error"] = str(exc)
             next_steps.append("Open /Applications/Gemini.app so its main window is available.")
@@ -1817,16 +2604,30 @@ MCP_TOOLS = [
                     "type": "string",
                     "enum": ["auto", "chat", "task"],
                     "default": "auto",
-                    "description": "Execution mode: 'auto' uses silent background Chat Mode unless workdir/files are provided.",
+                    "description": "Execution mode: 'auto' uses silent background Chat Mode (including when context_paths are passed) unless workdir/context_files/direct_edit are provided.",
+                },
+                "session_key": {
+                    "type": "string",
+                    "description": "Stable session/topic identifier to bind to one Gemini.app conversation (omit to reuse '<caller>:default').",
                 },
                 "new_chat": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Start a brand-new conversation instead of reusing the current Chat session (Chat mode auto-rotates every 10 turns).",
+                    "description": "Explicitly start a brand-new conversation instead of reusing the conversation bound to session_key.",
+                },
+                "context_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Local files or directories to pack locally (skipping binaries and secrets) and inject directly into silent Chat Mode without Task folder dialogs.",
+                },
+                "max_context_bytes": {
+                    "type": "integer",
+                    "default": DEFAULT_MAX_CONTEXT_BYTES,
+                    "description": f"Maximum total UTF-8 byte budget for packed context_paths (default {DEFAULT_MAX_CONTEXT_BYTES}, hard cap {HARD_MAX_CONTEXT_BYTES}).",
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional Gemini model hint (e.g. 'Neon', 'Flash'). Omit to keep the currently selected model.",
+                    "description": "Optional explicit Gemini model override (e.g. 'Neon', 'Flash'). Always omit to keep the user's currently selected model in Gemini.app.",
                 },
                 "workdir": {
                     "type": "string",
@@ -1949,6 +2750,9 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
                 cua,
                 prompt=str(args["prompt"]),
                 new_chat=bool(args.get("new_chat", False)),
+                session_key=args.get("session_key"),
+                context_paths=list(args.get("context_paths") or []),
+                max_context_bytes=int(args.get("max_context_bytes", DEFAULT_MAX_CONTEXT_BYTES)),
                 model=args.get("model"),
                 caller=detect_caller(args.get("caller")),
                 timeout_sec=float(args.get("timeout_sec", 180)),
@@ -2111,8 +2915,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--prompt", help="Task prompt text (use '-' to read stdin).")
     p_run.add_argument("--prompt-file", help="Path to a file containing the task prompt.")
     p_run.add_argument("--mode", choices=("auto", "chat", "task"), default="auto", help="Execution mode (default: auto).")
-    p_run.add_argument("--new-chat", action="store_true", help="Start a fresh Chat conversation instead of reusing.")
-    p_run.add_argument("--model", help="Optional target model substring (e.g. Neon, Flash).")
+    p_run.add_argument("--session-key", help="Stable session/topic key bound to one Gemini.app conversation.")
+    p_run.add_argument("--new-chat", action="store_true", help="Start a fresh Chat conversation instead of reusing bound session.")
+    p_run.add_argument("--context-path", action="append", default=[], help="Local file/dir to pack locally into silent Chat Mode.")
+    p_run.add_argument("--max-context-bytes", type=int, default=DEFAULT_MAX_CONTEXT_BYTES, help="Max total byte budget for --context-path packing.")
+    p_run.add_argument("--model", help="Optional explicit target model substring (omit to keep current model).")
     p_run.add_argument("--workdir", help="Working directory inside an authorized folder (triggers Task Mode).")
     p_run.add_argument("--folder", action="append", default=[], help="Extra pre-authorized folder(s) to mount.")
     p_run.add_argument("--context-file", action="append", default=[], help="Reference file(s) for Gemini.app to read.")
@@ -2146,6 +2953,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_jb = sub.add_parser("jobs", help="List recent delegated jobs across all harnesses.")
     p_jb.add_argument("--limit", type=int, default=20)
     p_jb.add_argument("--json", action="store_true")
+
+    p_ss = sub.add_parser("sessions", help="List persistent session_key -> Gemini conversation bindings.")
+    p_ss.add_argument("--json", action="store_true")
 
     return p
 
@@ -2199,6 +3009,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cua,
                     prompt=prompt_text,
                     new_chat=args.new_chat,
+                    session_key=args.session_key,
+                    context_paths=args.context_path,
+                    max_context_bytes=args.max_context_bytes,
                     model=args.model,
                     caller=detect_caller(args.caller),
                     timeout_sec=args.timeout,
@@ -2243,6 +3056,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "jobs":
             _emit({"jobs": list_all_jobs(limit=args.limit)})
+            return 0
+
+        if args.cmd == "sessions":
+            _emit(list_session_bindings())
             return 0
 
     except DelegateError as exc:

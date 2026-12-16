@@ -41,7 +41,10 @@ CACHE_DIR = Path.home() / ".cache" / "gemini-app-delegate"
 JOBS_DIR = CACHE_DIR / "jobs"
 LOCK_FILE = CACHE_DIR / "dispatch.lock"
 FOLDERS_CACHE_FILE = CACHE_DIR / "folders_cache.json"
+CHAT_STATE_FILE = CACHE_DIR / "chat_state.json"
 FOLDERS_CACHE_TTL_SEC = 600
+CHAT_MAX_TURNS = 10
+CHAT_COOLDOWN_SEC = 2.0
 GEMINI_APP_BUNDLE = Path("/Applications/Gemini.app")
 SENTINEL_PREFIX = "<!-- GEMINI_DELEGATE_DONE:"
 SENTINEL_SUFFIX = " -->"
@@ -53,6 +56,7 @@ NEW_CHAT_LABELS = ("发起新对话", "New chat", "New Chat")
 TASK_MODE_IDS = ("chat-input-mode-assign",)
 TASK_MODE_LABELS = ("任务", "Task", "Tasks")
 ASK_MODE_IDS = ("chat-input-mode-ask",)
+ASK_MODE_LABELS = ("对话", "Ask", "Chat")
 FOLDER_BTN_LABELS = ("文件夹", "Folders", "Connected folders", "Folder")
 SEND_BTN_IDS = ("send_button",)
 SEND_BTN_LABELS = ("提交", "发送", "Submit", "Send")
@@ -60,6 +64,12 @@ STOP_BTN_IDS = ("stop_button",)
 STOP_BTN_LABELS = ("停止回答", "Stop", "Stop responding")
 REMOVE_BTN_LABELS = ("移除", "Remove")
 SEARCH_FOLDER_LABELS = ("搜索文件夹", "Search folders", "Search folder")
+MODEL_BTN_IDS = ("tab_stop_model_selector",)
+COPY_BTN_IDS = ("copy-button",)
+COPY_BTN_LABELS = ("复制回答", "Copy response", "Copy")
+INPUT_TEXTAREA_LABELS = ("问问 Gemini", "Ask Gemini", "分配任务", "接下来做什么？")
+TASK_INPUT_LABELS = ("分配任务", "接下来做什么？")
+DISCLAIMER_PREFIXES = ("Gemini 是一款 AI 工具", "Gemini can make mistakes")
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -1043,12 +1053,15 @@ def dispatch_task(
         try:
             sidebar_was_open, els = _prepare_new_task_view(cua, pid, window_id)
 
-            folder_btn = find_folder_chip_button(els)
-            assert folder_btn is not None
-            cua.click_token(pid, window_id, folder_btn["element_token"], allow_ax_25204=True)
-            time.sleep(0.35)
-            menu_state = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
-            live_items = parse_folder_menu_items(menu_state["elements"])
+            known_folders = _read_cached_folders()
+            live_items: List[Dict[str, Any]] = []
+            if not known_folders:
+                folder_btn = find_folder_chip_button(els)
+                assert folder_btn is not None
+                cua.click_token(pid, window_id, folder_btn["element_token"], allow_ax_25204=True)
+                time.sleep(0.35)
+                menu_state = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
+                live_items = parse_folder_menu_items(menu_state["elements"])
 
             if live_items:
                 _write_cached_folders(
@@ -1140,6 +1153,7 @@ def dispatch_task(
 
     meta: Dict[str, Any] = {
         "job_id": job_id,
+        "mode": "task",
         "status": "running" if started else "dispatched",
         "caller": caller,
         "lang": resolved_lang,
@@ -1159,12 +1173,461 @@ def dispatch_task(
 
 
 # ---------------------------------------------------------------------------
+# Fast background Chat Mode (zero focus steal, zero clipboard, zero files)
+# ---------------------------------------------------------------------------
+
+
+def _read_chat_state() -> Dict[str, Any]:
+    if not CHAT_STATE_FILE.exists():
+        return {"turn_count": 0, "last_completed_ts": 0.0}
+    try:
+        data = json.loads(CHAT_STATE_FILE.read_text(encoding="utf-8"))
+        return {
+            "turn_count": int(data.get("turn_count", 0)),
+            "last_completed_ts": float(data.get("last_completed_ts", 0.0)),
+        }
+    except Exception:
+        return {"turn_count": 0, "last_completed_ts": 0.0}
+
+
+def _write_chat_state(turn_count: int, last_completed_ts: float) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    CHAT_STATE_FILE.write_text(
+        json.dumps(
+            {"turn_count": turn_count, "last_completed_ts": last_completed_ts},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _enforce_chat_cooldown() -> None:
+    state = _read_chat_state()
+    last_ts = float(state.get("last_completed_ts", 0.0))
+    if last_ts <= 0.0:
+        return
+    remaining = CHAT_COOLDOWN_SEC - (time.time() - last_ts)
+    if remaining > 0.0:
+        time.sleep(min(remaining, CHAT_COOLDOWN_SEC))
+
+
+def _is_copy_button(el: Dict[str, Any]) -> bool:
+    aid = str(el.get("automation_id") or el.get("identifier") or "")
+    lbl = str(el.get("label") or "")
+    return aid in COPY_BTN_IDS or lbl in COPY_BTN_LABELS
+
+
+def _extract_latest_chat_reply(
+    elements: List[Dict[str, Any]],
+    observations: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Extract the newest assistant reply strictly from macOS AX nodes (no clipboard)."""
+    copy_indices = [idx for idx, el in enumerate(elements) if _is_copy_button(el)]
+    if not copy_indices:
+        return ""
+    last_copy_idx = copy_indices[-1]
+    prev_copy_idx = copy_indices[-2] if len(copy_indices) >= 2 else -1
+
+    skip_ids = {
+        "thumb-up-unselected",
+        "thumb-down-unselected",
+        "thumb-up-selected",
+        "thumb-down-selected",
+        "copy-button",
+        "cua_artifact_open_button",
+        "sidebar_toggle",
+        "sidebar_header_search",
+        "share_button",
+        "collapse_button",
+        "more_button",
+        "mic_button",
+        "send_button",
+        "stop_button",
+        "tab_stop_model_selector",
+        "chat-input-mode-ask",
+        "chat-input-mode-assign",
+    }
+    skip_labels = {
+        "答得好",
+        "答得不好",
+        "重新生成",
+        "复制回答",
+        "更多操作",
+        "打开",
+        "已收起",
+        "展开",
+        "共享屏幕",
+        "附加",
+        "发起新对话",
+        "搜索",
+        "打开/关闭边栏",
+        "Regenerate",
+        "More",
+        "Open",
+    }
+
+    heading_el: Optional[Dict[str, Any]] = None
+    collected: List[str] = []
+    for idx in range(last_copy_idx - 1, prev_copy_idx, -1):
+        el = elements[idx]
+        role = str(el.get("role") or "")
+        aid = str(el.get("automation_id") or el.get("identifier") or "")
+        lbl = str(el.get("label") or "")
+        desc = str(el.get("description") or "")
+        val = str(el.get("value") or "")
+        frame = el.get("frame") if isinstance(el.get("frame"), dict) else {}
+
+        if role == "AXHeading":
+            heading_el = el
+            break
+        if aid.startswith("userMessage.") or aid.startswith("sidebar."):
+            break
+        if frame and float(frame.get("x", 400)) < 300:
+            continue
+        if role in ("AXToolbar", "AXMenuBar", "AXMenuBarItem", "AXRow"):
+            continue
+        if aid in skip_ids or lbl in skip_labels:
+            continue
+        if lbl in INPUT_TEXTAREA_LABELS or desc in INPUT_TEXTAREA_LABELS:
+            continue
+
+        text = (lbl or desc or val).strip()
+        if not text:
+            continue
+        if text == "info" or any(text.startswith(p) for p in DISCLAIMER_PREFIXES):
+            continue
+        if not collected or text != collected[-1]:
+            collected.append(text)
+
+    if collected:
+        collected.reverse()
+        return "\n\n".join(collected).strip()
+
+    # Fallback to observations vertically positioned between user heading and copy button
+    if observations:
+        min_y = float((heading_el or {}).get("frame", {}).get("y", 0.0))
+        max_y = float(elements[last_copy_idx].get("frame", {}).get("y", 99999.0))
+        obs_texts: List[str] = []
+        for ob in observations:
+            frame = ob.get("frame") if isinstance(ob.get("frame"), dict) else {}
+            ox = float(frame.get("x", 0.0))
+            oy = float(frame.get("y", 0.0))
+            if ox < 300 or oy <= min_y or oy >= max_y:
+                continue
+            txt = str(ob.get("label") or ob.get("value") or "").strip()
+            if not txt or txt == "info" or any(txt.startswith(p) for p in DISCLAIMER_PREFIXES):
+                continue
+            if not obs_texts or txt != obs_texts[-1]:
+                obs_texts.append(txt)
+        if obs_texts:
+            return "\n\n".join(obs_texts).strip()
+
+    return ""
+
+
+def _build_chat_dispatch_js(pid: int, wid: int, prompt: str, force_new_chat: bool, target_model: Optional[str]) -> str:
+    payload = json.dumps(
+        {
+            "pid": pid,
+            "wid": wid,
+            "prompt": prompt,
+            "forceNewChat": force_new_chat,
+            "targetModel": target_model or "",
+        },
+        ensure_ascii=False,
+    )
+    return f"""
+const cfg = {payload};
+const {{ pid, wid, prompt, forceNewChat, targetModel }} = cfg;
+const t0 = Date.now();
+
+async function getEls(maxDepth = 16, maxEls = 450) {{
+  return await cua.call("get_window_state", {{
+    pid, window_id: wid,
+    include_accessibility_tree: true,
+    include_screenshot: false,
+    max_depth: maxDepth,
+    max_elements: maxEls,
+    timeout_ms: 5000,
+    tree_format: "elements"
+  }});
+}}
+
+function findBy(els, {{roles, ids, labels}}) {{
+  return els.find(el => {{
+    if (roles && !roles.includes(el.role)) return false;
+    const aid = String(el.automation_id || el.identifier || "");
+    const lbl = String(el.label || "");
+    const desc = String(el.description || "");
+    const title = String(el.title || "");
+    if (ids && ids.includes(aid)) return true;
+    if (labels && labels.some(l => l === lbl || l === desc || l === title)) return true;
+    return false;
+  }});
+}}
+
+function findInputArea(els) {{
+  const inputLabels = ["问问 Gemini", "Ask Gemini", "分配任务", "接下来做什么？"];
+  const byLbl = els.find(e => e.role === "AXTextArea" && (inputLabels.includes(String(e.label || "")) || inputLabels.includes(String(e.description || ""))));
+  if (byLbl) return byLbl;
+  const scrollArea = els.find(e => e.role === "AXScrollArea");
+  if (scrollArea) {{
+    const child = els.find(e => e.role === "AXTextArea" && e.parent_index === scrollArea.element_index);
+    if (child) return child;
+  }}
+  return els.find(e => e.role === "AXTextArea");
+}}
+
+let st = await getEls();
+let els = st.elements || [];
+let inputTa = findInputArea(els);
+const hasTaskUi = (
+  !!findBy(els, {{roles: ["AXButton"], ids: ["floating_work_pane_button"], labels: ["文件夹", "Folders", "移除", "Remove"]}}) ||
+  (inputTa && ["分配任务", "接下来做什么？"].includes(String(inputTa.label || "")))
+);
+
+let startedNewChat = false;
+if (forceNewChat || hasTaskUi || !inputTa) {{
+  let newChatBtn = findBy(els, {{roles: ["AXButton"], labels: ["发起新对话", "New chat", "New Chat"]}});
+  let sbToggle = findBy(els, {{roles: ["AXButton"], ids: ["sidebar_toggle"], labels: ["打开/关闭边栏", "Toggle Sidebar", "Show Sidebar", "Hide Sidebar"]}});
+  const sidebarWasOpen = !!newChatBtn;
+  if (!newChatBtn && sbToggle) {{
+    await cua.call("click", {{pid, window_id: wid, element_token: sbToggle.element_token, delivery_mode: "background"}});
+    await cua.sleep(300);
+    st = await getEls();
+    els = st.elements || [];
+    newChatBtn = findBy(els, {{roles: ["AXButton"], labels: ["发起新对话", "New chat", "New Chat"]}});
+    sbToggle = findBy(els, {{roles: ["AXButton"], ids: ["sidebar_toggle"], labels: ["打开/关闭边栏", "Toggle Sidebar", "Show Sidebar", "Hide Sidebar"]}});
+  }}
+  if (!newChatBtn) throw new Error("NEW_CHAT_BTN_MISSING");
+  await cua.call("click", {{pid, window_id: wid, element_token: newChatBtn.element_token, delivery_mode: "background"}});
+  await cua.sleep(300);
+  startedNewChat = true;
+
+  if (!sidebarWasOpen && sbToggle) {{
+    st = await getEls();
+    const sb2 = findBy(st.elements || [], {{roles: ["AXButton"], ids: ["sidebar_toggle"], labels: ["打开/关闭边栏", "Toggle Sidebar", "Show Sidebar", "Hide Sidebar"]}});
+    if (sb2) {{
+      await cua.call("click", {{pid, window_id: wid, element_token: sb2.element_token, delivery_mode: "background"}});
+      await cua.sleep(250);
+    }}
+  }}
+  st = await getEls();
+  els = st.elements || [];
+}}
+
+const askBtn = findBy(els, {{roles: ["AXButton"], ids: ["chat-input-mode-ask"], labels: ["对话", "Ask", "Chat"]}});
+if (askBtn && askBtn.selected !== true) {{
+  await cua.call("click", {{pid, window_id: wid, element_token: askBtn.element_token, delivery_mode: "background"}});
+  await cua.sleep(250);
+  st = await getEls();
+  els = st.elements || [];
+}}
+
+let modelBtn = findBy(els, {{roles: ["AXButton"], ids: ["tab_stop_model_selector"]}});
+let activeModel = modelBtn ? String(modelBtn.label || "") : "";
+if (targetModel && modelBtn && !activeModel.toLowerCase().includes(targetModel.toLowerCase())) {{
+  for (let attempt = 0; attempt < 6; attempt++) {{
+    const mode = attempt < 3 ? "background" : "foreground";
+    await cua.call("hotkey", {{keys: ["shift", "cmd", "]"], pid, window_id: wid, delivery_mode: mode}});
+    await cua.sleep(250);
+    st = await getEls();
+    els = st.elements || [];
+    modelBtn = findBy(els, {{roles: ["AXButton"], ids: ["tab_stop_model_selector"]}});
+    activeModel = modelBtn ? String(modelBtn.label || "") : "";
+    if (activeModel.toLowerCase().includes(targetModel.toLowerCase())) break;
+  }}
+}}
+
+const beforeCopyCount = els.filter(e => String(e.automation_id || e.identifier || "") === "copy-button" || ["复制回答", "Copy response", "Copy"].includes(String(e.label || ""))).length;
+inputTa = findInputArea(els);
+if (!inputTa) throw new Error("TEXTAREA_MISSING");
+
+await cua.call("type_text", {{pid, window_id: wid, element_token: inputTa.element_token, text: prompt, delivery_mode: "background"}});
+await cua.sleep(200);
+
+st = await getEls();
+els = st.elements || [];
+const sendBtn = findBy(els, {{roles: ["AXButton"], ids: ["send_button"], labels: ["提交", "发送", "Submit", "Send"]}});
+if (!sendBtn) throw new Error("SEND_BTN_MISSING");
+await cua.call("click", {{pid, window_id: wid, element_token: sendBtn.element_token, delivery_mode: "background"}});
+const dispatchMs = Date.now() - t0;
+
+const winEl = els.find(e => e.role === "AXWindow");
+const windowTitle = winEl ? String(winEl.title || winEl.label || "") : "";
+
+return {{
+  dispatch_ms: dispatchMs,
+  before_copy_count: beforeCopyCount,
+  started_new_chat: startedNewChat,
+  active_model: activeModel,
+  window_title: windowTitle
+}};
+"""
+
+
+def _build_chat_wait_js(pid: int, wid: int, before_copy_count: int, chunk_ms: int) -> str:
+    iters = max(1, int(chunk_ms // 250))
+    return f"""
+const pid = {pid};
+const wid = {wid};
+const targetCopies = {before_copy_count + 1};
+const maxIters = {iters};
+
+async function getEls(maxDepth = 16, maxEls = 500) {{
+  return await cua.call("get_window_state", {{
+    pid, window_id: wid,
+    include_accessibility_tree: true,
+    include_screenshot: false,
+    max_depth: maxDepth,
+    max_elements: maxEls,
+    timeout_ms: 5000,
+    tree_format: "elements"
+  }});
+}}
+
+for (let i = 0; i < maxIters; i++) {{
+  await cua.sleep(250);
+  const st = await getEls(16, 500);
+  const els = st.elements || [];
+  const hasStop = els.some(e =>
+    String(e.automation_id || e.identifier || "") === "stop_button" ||
+    ["停止回答", "Stop", "Stop responding"].includes(String(e.label || ""))
+  );
+  const copyCount = els.filter(e =>
+    String(e.automation_id || e.identifier || "") === "copy-button" ||
+    ["复制回答", "Copy response", "Copy"].includes(String(e.label || ""))
+  ).length;
+  if (!hasStop && copyCount >= targetCopies) {{
+    await cua.sleep(250);
+    const finalSt = await getEls(22, 1500);
+    const winEl = (finalSt.elements || []).find(e => e.role === "AXWindow");
+    return {{
+      done: true,
+      copy_count: copyCount,
+      window_title: winEl ? String(winEl.title || winEl.label || "") : "",
+      elements: finalSt.elements || [],
+      observations: finalSt.observations || []
+    }};
+  }}
+}}
+return {{ done: false }};
+"""
+
+
+def wait_for_chat_job(job_id: str, *, timeout_sec: float = 180.0) -> Dict[str, Any]:
+    meta = load_job(job_id)
+    if meta.get("status") == "completed" and meta.get("content") is not None:
+        return meta
+
+    cua = CuaClient()
+    pid = int(meta["pid"])
+    window_id = int(meta["window_id"])
+    before_copy_count = int(meta.get("before_copy_count", 0))
+    deadline = time.monotonic() + timeout_sec
+
+    while time.monotonic() < deadline:
+        rem_ms = int(min(45000, max(2000, (deadline - time.monotonic()) * 1000)))
+        wait_script = _build_chat_wait_js(pid, window_id, before_copy_count, rem_ms)
+        res = cua.call("run_script", {"script": wait_script, "timeout_ms": rem_ms + 15000, "max_calls": 450}, timeout=rem_ms / 1000.0 + 20.0)
+        val = res.get("value") if isinstance(res, dict) else None
+        if isinstance(val, dict) and val.get("done"):
+            reply_text = _extract_latest_chat_reply(val.get("elements") or [], val.get("observations") or [])
+            now_ts = time.time()
+            chat_state = _read_chat_state()
+            new_turns = 1 if meta.get("started_new_chat") else int(chat_state.get("turn_count", 0)) + 1
+            _write_chat_state(new_turns, now_ts)
+
+            meta["status"] = "completed"
+            meta["completed_at"] = datetime.now(timezone.utc).isoformat()
+            meta["elapsed_sec"] = round(now_ts - float(meta.get("created_ts", now_ts)), 2)
+            meta["turn_count"] = new_turns
+            meta["window_title"] = val.get("window_title") or meta.get("window_title", "")
+            meta["content"] = reply_text
+            meta["preview"] = reply_text[:500]
+            save_job(meta)
+            return meta
+
+    meta["status"] = "timeout"
+    meta["elapsed_sec"] = round(time.time() - float(meta.get("created_ts", time.time())), 2)
+    meta["retryable"] = False
+    meta["guidance"] = "Timed out waiting for Gemini.app Chat reply. Do not auto-retry in a loop; inspect Gemini.app or report to the user."
+    save_job(meta)
+    return meta
+
+
+def dispatch_chat(
+    cua: CuaClient,
+    *,
+    prompt: str,
+    new_chat: bool = False,
+    model: Optional[str] = None,
+    caller: str = "cli",
+    timeout_sec: float = 180.0,
+    wait: bool = True,
+) -> Dict[str, Any]:
+    """Fast 100% background Chat Mode dispatch via single run_script (zero focus steal, zero clipboard)."""
+    t_start = time.time()
+    job_id = make_job_id()
+    pid, window_id, _ = cua.find_gemini_window()
+
+    with dispatch_lock():
+        _enforce_chat_cooldown()
+        chat_state = _read_chat_state()
+        force_new = bool(new_chat) or int(chat_state.get("turn_count", 0)) >= CHAT_MAX_TURNS
+        script = _build_chat_dispatch_js(pid, window_id, prompt, force_new, model)
+        try:
+            res = cua.call("run_script", {"script": script, "timeout_ms": 30000, "max_calls": 100}, timeout=35.0)
+        except DelegateError as exc:
+            exc.details["retryable"] = False
+            exc.details["guidance"] = "Chat dispatch failed. Do not auto-retry in a loop; report the error to the user."
+            raise
+
+    val = res.get("value") if isinstance(res, dict) else None
+    if not isinstance(val, dict):
+        raise DelegateError(
+            f"Unexpected run_script response during chat dispatch: {str(res)[:300]}",
+            code="CHAT_DISPATCH_FAILED",
+            details={"retryable": False, "guidance": "Do not auto-retry in a loop."},
+        )
+
+    meta: Dict[str, Any] = {
+        "job_id": job_id,
+        "mode": "chat",
+        "status": "running",
+        "caller": caller,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_ts": t_start,
+        "pid": pid,
+        "window_id": window_id,
+        "dispatch_ms": val.get("dispatch_ms"),
+        "before_copy_count": int(val.get("before_copy_count", 0)),
+        "started_new_chat": bool(val.get("started_new_chat", False)),
+        "active_model": val.get("active_model", ""),
+        "window_title": val.get("window_title", ""),
+        "retryable": False,
+    }
+    save_job(meta)
+
+    if wait:
+        return wait_for_chat_job(job_id, timeout_sec=timeout_sec)
+    return meta
+
+
+# ---------------------------------------------------------------------------
 # Lock-free status, wait, read, doctor
 # ---------------------------------------------------------------------------
 
 
 def inspect_job_status(job_id: str, *, check_ui: bool = False) -> Dict[str, Any]:
     meta = load_job(job_id)
+    if meta.get("mode") == "chat":
+        elapsed = round(time.time() - float(meta.get("created_ts", time.time())), 1)
+        out = dict(meta)
+        out["elapsed_sec"] = meta.get("elapsed_sec", elapsed)
+        return out
+
     result_path = Path(meta["result_file"])
     elapsed = round(time.time() - float(meta.get("created_ts", time.time())), 1)
 
@@ -1229,7 +1692,11 @@ def inspect_job_status(job_id: str, *, check_ui: bool = False) -> Dict[str, Any]
     }
 
 
-def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: float = 5.0) -> Dict[str, Any]:
+def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: float = 0.5) -> Dict[str, Any]:
+    meta = load_job(job_id)
+    if meta.get("mode") == "chat":
+        return wait_for_chat_job(job_id, timeout_sec=timeout_sec)
+
     deadline = time.monotonic() + timeout_sec
     while True:
         info = inspect_job_status(job_id, check_ui=False)
@@ -1242,11 +1709,20 @@ def wait_for_job(job_id: str, *, timeout_sec: float = 600.0, poll_interval: floa
             meta["status"] = "timeout"
             save_job(meta)
             return info
-        time.sleep(max(1.0, poll_interval))
+        time.sleep(max(0.2, poll_interval))
 
 
 def read_job_result(job_id: str) -> Dict[str, Any]:
     info = inspect_job_status(job_id, check_ui=False)
+    if info.get("mode") == "chat":
+        if info.get("content") is None:
+            raise DelegateError(
+                f"Chat reply not ready yet for job {job_id} (current status: {info.get('status')})",
+                code="RESULT_NOT_READY",
+                details=info,
+            )
+        return info
+
     result_path = Path(info["result_file"])
     if not result_path.exists():
         raise DelegateError(
@@ -1327,35 +1803,49 @@ MCP_TOOLS = [
     {
         "name": "gemini_app_delegate",
         "description": (
-            "Delegate a task to macOS native Gemini.app (Task Mode, separate Gemini App quota). "
-            "Runs 100% in the background via Accessibility without stealing focus or switching Spaces. "
-            "Best for deep web research, long docs/copywriting, offline Python/Swift/Node batch work, "
-            "image rendering, and scoped repo drafts. Not suitable for host browser automation, "
-            "full xcodebuild/Simulator, or unattended terminal networking (curl/git push)."
+            "Delegate a question or task to macOS native Gemini.app (separate Gemini App quota). "
+            "By default (mode='auto' without workdir/files), runs 100% silently in the background via Chat Mode "
+            "with zero focus steal, zero folder dialogs, and zero clipboard usage, returning the reply directly. "
+            "Pass workdir (or mode='task') only when Gemini.app needs to read/write local files via Task Mode."
         ),
         "inputSchema": {
             "type": "object",
             "required": ["prompt"],
             "properties": {
-                "prompt": {"type": "string", "description": "Detailed task instructions for Gemini.app."},
+                "prompt": {"type": "string", "description": "Question or task instructions for Gemini.app."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "chat", "task"],
+                    "default": "auto",
+                    "description": "Execution mode: 'auto' uses silent background Chat Mode unless workdir/files are provided.",
+                },
+                "new_chat": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Start a brand-new conversation instead of reusing the current Chat session (Chat mode auto-rotates every 10 turns).",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional Gemini model hint (e.g. 'Neon', 'Flash'). Omit to keep the currently selected model.",
+                },
                 "workdir": {
                     "type": "string",
-                    "description": "Local working directory inside an authorized folder. Omit to use the default handoff root.",
+                    "description": "Optional local directory inside an authorized folder (triggers Task Mode).",
                 },
                 "extra_folders": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional extra pre-authorized folders to attach (e.g. ['~/Downloads']).",
+                    "description": "Optional extra pre-authorized folders to attach in Task Mode.",
                 },
                 "context_files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional file paths inside workdir/attached folders for Gemini.app to read.",
+                    "description": "Optional file paths inside workdir/attached folders for Gemini.app to read (triggers Task Mode).",
                 },
-                "result_file": {"type": "string", "description": "Optional explicit path for result.md inside an attached folder."},
+                "result_file": {"type": "string", "description": "Optional explicit path for result.md in Task Mode."},
                 "direct_edit": {
                     "type": "boolean",
-                    "description": "If true, permits Gemini.app to edit files directly in workdir.",
+                    "description": "If true, permits Gemini.app to edit files directly in workdir (triggers Task Mode).",
                     "default": False,
                 },
                 "allow_home": {"type": "boolean", "default": False},
@@ -1363,10 +1853,9 @@ MCP_TOOLS = [
                 "lang": {"type": "string", "enum": ["auto", "en", "zh"], "default": "auto"},
                 "wait": {
                     "type": "boolean",
-                    "description": "Wait for result.md before returning (default false for non-blocking async dispatch).",
-                    "default": False,
+                    "description": "Wait for the reply before returning (defaults to true in Chat Mode, false in Task Mode).",
                 },
-                "timeout_sec": {"type": "number", "default": 600},
+                "timeout_sec": {"type": "number", "default": 180},
             },
         },
     },
@@ -1384,14 +1873,14 @@ MCP_TOOLS = [
     },
     {
         "name": "gemini_app_wait",
-        "description": "Wait until a delegated Gemini.app job writes result.md (or times out).",
+        "description": "Wait until a delegated Gemini.app job completes (or times out).",
         "inputSchema": {
             "type": "object",
             "required": ["job_id"],
             "properties": {
                 "job_id": {"type": "string"},
                 "timeout_sec": {"type": "number", "default": 600},
-                "poll_interval": {"type": "number", "default": 5},
+                "poll_interval": {"type": "number", "default": 0.5},
             },
         },
     },
@@ -1420,6 +1909,20 @@ MCP_TOOLS = [
 ]
 
 
+def _resolve_execution_mode(
+    mode: str,
+    workdir: Optional[Path],
+    extra_folders: List[Path],
+    context_files: List[str],
+    direct_edit: bool,
+) -> str:
+    if mode in ("chat", "task"):
+        return mode
+    if workdir is not None or extra_folders or context_files or direct_edit:
+        return "task"
+    return "chat"
+
+
 def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
     cua = CuaClient()
     if name == "gemini_app_folders":
@@ -1436,21 +1939,37 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
     if name == "gemini_app_delegate":
         workdir = expand_real_path(args["workdir"]) if args.get("workdir") else None
         extra = [expand_real_path(p) for p in (args.get("extra_folders") or [])]
+        context_files = list(args.get("context_files") or [])
+        direct_edit = bool(args.get("direct_edit", False))
+        resolved_mode = _resolve_execution_mode(str(args.get("mode", "auto")), workdir, extra, context_files, direct_edit)
+
+        if resolved_mode == "chat":
+            wait_flag = bool(args["wait"]) if "wait" in args else True
+            return dispatch_chat(
+                cua,
+                prompt=str(args["prompt"]),
+                new_chat=bool(args.get("new_chat", False)),
+                model=args.get("model"),
+                caller=detect_caller(args.get("caller")),
+                timeout_sec=float(args.get("timeout_sec", 180)),
+                wait=wait_flag,
+            )
+
         result_file = expand_real_path(args["result_file"]) if args.get("result_file") else None
         meta = dispatch_task(
             cua,
             prompt=str(args["prompt"]),
             workdir=workdir,
             extra_folders=extra,
-            context_files=list(args.get("context_files") or []),
+            context_files=context_files,
             result_file=result_file,
-            direct_edit=bool(args.get("direct_edit", False)),
+            direct_edit=direct_edit,
             allow_home=bool(args.get("allow_home", False)),
             caller=detect_caller(args.get("caller")),
             lang=str(args.get("lang", "auto")),
         )
         if args.get("wait", False):
-            return wait_for_job(meta["job_id"], timeout_sec=float(args.get("timeout_sec", 600)))
+            return wait_for_job(meta["job_id"], timeout_sec=float(args.get("timeout_sec", 600)), poll_interval=0.5)
         return meta
 
     if name == "gemini_app_status":
@@ -1460,7 +1979,7 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
         return wait_for_job(
             str(args["job_id"]),
             timeout_sec=float(args.get("timeout_sec", 600)),
-            poll_interval=float(args.get("poll_interval", 5)),
+            poll_interval=float(args.get("poll_interval", 0.5)),
         )
 
     if name == "gemini_app_read_result":
@@ -1588,10 +2107,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fol.add_argument("--allow-home", action="store_true", help="Allow matching '~' if no narrower folder fits.")
     p_fol.add_argument("--json", action="store_true")
 
-    p_run = sub.add_parser("run", help="Dispatch a task to Gemini.app Task Mode in the background.")
+    p_run = sub.add_parser("run", help="Dispatch a question/task to Gemini.app (Chat Mode by default, Task Mode when workdir/files provided).")
     p_run.add_argument("--prompt", help="Task prompt text (use '-' to read stdin).")
     p_run.add_argument("--prompt-file", help="Path to a file containing the task prompt.")
-    p_run.add_argument("--workdir", help="Working directory inside an authorized folder.")
+    p_run.add_argument("--mode", choices=("auto", "chat", "task"), default="auto", help="Execution mode (default: auto).")
+    p_run.add_argument("--new-chat", action="store_true", help="Start a fresh Chat conversation instead of reusing.")
+    p_run.add_argument("--model", help="Optional target model substring (e.g. Neon, Flash).")
+    p_run.add_argument("--workdir", help="Working directory inside an authorized folder (triggers Task Mode).")
     p_run.add_argument("--folder", action="append", default=[], help="Extra pre-authorized folder(s) to mount.")
     p_run.add_argument("--context-file", action="append", default=[], help="Reference file(s) for Gemini.app to read.")
     p_run.add_argument("--result-file", help="Explicit output result.md path inside an attached folder.")
@@ -1603,7 +2125,7 @@ def build_parser() -> argparse.ArgumentParser:
     wait_grp.add_argument("--wait", dest="wait", action="store_true", default=True, help="Wait for completion (default).")
     wait_grp.add_argument("--no-wait", dest="wait", action="store_false", help="Return immediately with job_id.")
     p_run.add_argument("--timeout", type=float, default=600.0, help="Wait timeout in seconds (default: 600).")
-    p_run.add_argument("--poll-interval", type=float, default=5.0, help="Poll interval in seconds (default: 5).")
+    p_run.add_argument("--poll-interval", type=float, default=0.5, help="Poll interval in seconds (default: 0.5).")
     p_run.add_argument("--json", action="store_true")
 
     p_st = sub.add_parser("status", help="Inspect status of a delegated job.")
@@ -1614,7 +2136,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt = sub.add_parser("wait", help="Wait for a previously dispatched job to finish.")
     p_wt.add_argument("job_id")
     p_wt.add_argument("--timeout", type=float, default=600.0)
-    p_wt.add_argument("--poll-interval", type=float, default=5.0)
+    p_wt.add_argument("--poll-interval", type=float, default=0.5)
     p_wt.add_argument("--json", action="store_true")
 
     p_rd = sub.add_parser("read", help="Read result.md of a completed job.")
@@ -1671,6 +2193,20 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             workdir = expand_real_path(args.workdir) if args.workdir else None
             extras = [expand_real_path(f) for f in args.folder]
+            resolved_mode = _resolve_execution_mode(args.mode, workdir, extras, args.context_file, args.direct)
+            if resolved_mode == "chat":
+                final = dispatch_chat(
+                    cua,
+                    prompt=prompt_text,
+                    new_chat=args.new_chat,
+                    model=args.model,
+                    caller=detect_caller(args.caller),
+                    timeout_sec=args.timeout,
+                    wait=args.wait,
+                )
+                _emit(final)
+                return 0 if final["status"] in ("completed", "running") else 1
+
             res_file = expand_real_path(args.result_file) if args.result_file else None
             meta = dispatch_task(
                 cua,

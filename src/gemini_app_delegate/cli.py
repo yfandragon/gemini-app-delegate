@@ -59,6 +59,7 @@ SEND_BTN_LABELS = ("提交", "发送", "Submit", "Send")
 STOP_BTN_IDS = ("stop_button",)
 STOP_BTN_LABELS = ("停止回答", "Stop", "Stop responding")
 REMOVE_BTN_LABELS = ("移除", "Remove")
+SEARCH_FOLDER_LABELS = ("搜索文件夹", "Search folders", "Search folder")
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -125,6 +126,10 @@ def choose_default_handoff_root(authorized_folders: Optional[List[Dict[str, str]
         for item in folders
         if item.get("path") and expand_real_path(item["path"]) != home
     }
+
+    for folder_path in sorted(resolved_set, key=lambda p: len(p.parts)):
+        if folder_path.name == "gemini-handoff":
+            return folder_path
 
     for preferred in (home / "dev", home / "Documents", home / "Downloads", home / "Desktop"):
         if preferred.resolve() in resolved_set:
@@ -354,13 +359,14 @@ def build_task_markdown(
 def build_dispatch_prompt(task_file: Path, result_file: Path, lang: str) -> str:
     if lang == "zh":
         return (
-            f"请直接读取 `{task_file}` 并严格按其中要求执行，最终将完整结果及结尾完成标记写入 `{result_file}`。"
-            "无需反问，直接执行。"
+            f"请直接读取已挂载目录中的 `{task_file}`（文件 `{task_file.name}`）并严格按其中要求执行，"
+            f"最终将完整结果及结尾完成标记直接写入已挂载目录中的 `{result_file}`（文件 `{result_file.name}`）。"
+            "无需连接新目录，无需反问，直接执行。"
         )
     return (
-        f"Read `{task_file}` and execute all instructions directly. "
-        f"Write the complete report ending with the required completion marker to `{result_file}`. "
-        "Do not ask clarifying questions; proceed immediately."
+        f"Read `{task_file}` (file `{task_file.name}`) in the already-mounted folder and execute all instructions directly. "
+        f"Write the complete report ending with the required completion marker to `{result_file}` (file `{result_file.name}`) in the already-mounted folder. "
+        "Do not request connecting a new folder and do not ask clarifying questions; proceed immediately."
     )
 
 
@@ -788,6 +794,157 @@ def _restore_sidebar(cua: CuaClient, pid: int, window_id: int, sidebar_was_open:
         pass
 
 
+@contextlib.contextmanager
+def _frontmost_gemini_context(cua: CuaClient, pid: int, window_id: int):
+    """Temporarily activate Gemini.app for focus-gated menus and restore the prior app on exit."""
+    prev_pid: Optional[int] = None
+    try:
+        apps = cua.call("list_apps", {}).get("apps", [])
+        prev = next((a for a in apps if a.get("active")), None)
+        if prev and prev.get("pid") and int(prev["pid"]) != pid:
+            prev_pid = int(prev["pid"])
+    except Exception:
+        prev_pid = None
+
+    try:
+        cua.call("bring_to_front", {"pid": pid, "window_id": window_id})
+    except DelegateError as exc:
+        if "bring_to_front_exact_window_unverified" not in str(exc):
+            raise
+        time.sleep(0.25)
+        cua.call("bring_to_front", {"pid": pid})
+    time.sleep(0.3)
+    try:
+        yield
+    finally:
+        try:
+            cua.call("press_key", {"key": "escape", "pid": pid, "window_id": window_id})
+        except Exception:
+            pass
+        _dismiss_open_menu_if_any(cua, pid, window_id)
+        if prev_pid is not None:
+            try:
+                cua.call("bring_to_front", {"pid": prev_pid})
+            except Exception:
+                pass
+
+
+def _find_search_folder_field(elements: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    for el in elements:
+        if el.get("role") != "AXTextField":
+            continue
+        texts = (
+            str(el.get("label") or ""),
+            str(el.get("placeholder") or ""),
+            str(el.get("description") or ""),
+        )
+        if any(t in SEARCH_FOLDER_LABELS or "搜索" in t or "search" in t.lower() for t in texts):
+            return el
+    return None
+
+
+def _get_menu_dividers(elements: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    divs = [
+        el
+        for el in elements
+        if el.get("role") == "AXMenuItem"
+        and el.get("enabled") is False
+        and isinstance(el.get("frame"), dict)
+        and isinstance(el.get("screenshot_frame"), dict)
+    ]
+    divs.sort(key=lambda e: float(e["frame"].get("y", 0)))
+    return divs
+
+
+def _select_folder_via_search_menu(cua: CuaClient, pid: int, window_id: int, folder_name: str) -> None:
+    """Filter the searchable Connected Folders AXMenu and select the matching folder row."""
+    st1 = cua.call(
+        "get_window_state",
+        {
+            "pid": pid,
+            "window_id": window_id,
+            "include_accessibility_tree": True,
+            "include_screenshot": True,
+            "max_depth": 14,
+            "max_elements": 250,
+            "tree_format": "elements",
+        },
+        timeout=20.0,
+    )
+    els1 = st1.get("elements", [])
+    sbox = _find_search_folder_field(els1)
+    if not sbox or not isinstance(sbox.get("screenshot_frame"), dict):
+        raise DelegateError(
+            "Opened folder menu, but neither legacy AXMenuItems nor the search field were found.",
+            code="FOLDER_MENU_EMPTY",
+        )
+
+    sf_box = sbox["screenshot_frame"]
+    cua.call(
+        "click",
+        {
+            "pid": pid,
+            "window_id": window_id,
+            "x": sf_box["x"] + sf_box["w"] / 2.0,
+            "y": sf_box["y"] + sf_box["h"] / 2.0,
+            "capture_id": st1.get("capture_id"),
+            "delivery_mode": "foreground",
+        },
+    )
+    time.sleep(0.2)
+    cua.call("type_text", {"text": folder_name, "scope": "desktop", "delay_ms": 10})
+    time.sleep(0.4)
+
+    st2 = cua.call(
+        "get_window_state",
+        {
+            "pid": pid,
+            "window_id": window_id,
+            "include_accessibility_tree": True,
+            "include_screenshot": True,
+            "max_depth": 14,
+            "max_elements": 250,
+            "tree_format": "elements",
+        },
+        timeout=20.0,
+    )
+    dividers = _get_menu_dividers(st2.get("elements", []))
+    if len(dividers) < 2:
+        raise DelegateError(
+            f"Folder menu dividers missing after filtering for '{folder_name}'.",
+            code="FOLDER_MENU_EMPTY",
+        )
+
+    top_f, bot_f = dividers[0]["frame"], dividers[1]["frame"]
+    gap_pt = float(bot_f.get("y", 0)) - (float(top_f.get("y", 0)) + float(top_f.get("h", 0)))
+    if gap_pt < 20.0:
+        raise DelegateError(
+            f"Folder '{folder_name}' was not found in Gemini.app's Connected Folders menu.",
+            code="FOLDER_NOT_AUTHORIZED",
+        )
+
+    sf_top = dividers[0]["screenshot_frame"]
+    sf_bot = dividers[1]["screenshot_frame"]
+    row_x = sf_top["x"] + sf_top["w"] / 2.0
+    if gap_pt <= 60.0:
+        row_y = (sf_top["y"] + sf_top["h"] + sf_bot["y"]) / 2.0
+    else:
+        row_y = sf_top["y"] + sf_top["h"] + 17.0
+
+    cua.call(
+        "click",
+        {
+            "pid": pid,
+            "window_id": window_id,
+            "x": row_x,
+            "y": row_y,
+            "capture_id": st2.get("capture_id"),
+            "delivery_mode": "foreground",
+        },
+    )
+    time.sleep(0.4)
+
+
 def read_authorized_folders(cua: CuaClient, *, force_refresh: bool = False) -> List[Dict[str, str]]:
     if not force_refresh and FOLDERS_CACHE_FILE.exists():
         try:
@@ -809,7 +966,12 @@ def read_authorized_folders(cua: CuaClient, *, force_refresh: bool = False) -> L
             menu_state = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
             items = parse_folder_menu_items(menu_state["elements"])
             clean = [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in items]
-            _write_cached_folders(clean)
+            if clean:
+                _write_cached_folders(clean)
+                return clean
+            existing = _read_cached_folders()
+            if existing:
+                return existing
             return clean
         finally:
             _dismiss_open_menu_if_any(cua, pid, window_id)
@@ -836,16 +998,22 @@ def dispatch_task(
     effective_workdir.mkdir(parents=True, exist_ok=True)
 
     job_id = make_job_id()
-    is_dedicated_handoff = workdir is None or effective_workdir == default_root
+    is_dedicated_handoff = (
+        workdir is None
+        or effective_workdir == default_root
+        or effective_workdir.name == "gemini-handoff"
+    )
     if is_dedicated_handoff:
-        job_dir = effective_workdir / job_id
+        job_dir = effective_workdir
+        job_dir.mkdir(parents=True, exist_ok=True)
+        task_file = job_dir / f"{job_id}-task.md"
+        final_result_file = result_file.resolve() if result_file else (job_dir / f"{job_id}-result.md")
     else:
         job_dir = effective_workdir / ".gemini-handoff" / job_id
         ensure_git_local_exclude(effective_workdir, ".gemini-handoff/")
-
-    job_dir.mkdir(parents=True, exist_ok=True)
-    task_file = job_dir / "task.md"
-    final_result_file = result_file.resolve() if result_file else (job_dir / "result.md")
+        job_dir.mkdir(parents=True, exist_ok=True)
+        task_file = job_dir / "task.md"
+        final_result_file = result_file.resolve() if result_file else (job_dir / "result.md")
     final_result_file.parent.mkdir(parents=True, exist_ok=True)
 
     required_paths: List[Path] = [effective_workdir, task_file.parent, final_result_file.parent] + [
@@ -881,43 +1049,72 @@ def dispatch_task(
             time.sleep(0.35)
             menu_state = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
             live_items = parse_folder_menu_items(menu_state["elements"])
-            if not live_items:
-                raise DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
 
-            _write_cached_folders(
-                [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in live_items]
-            )
-
-            unique_needed: List[Dict[str, Any]] = []
-            seen_resolved: set[str] = set()
-            for rp in required_paths:
-                matched = resolve_authorized_folder(rp, live_items, allow_home=allow_home)
-                if matched["resolved_path"] not in seen_resolved:
-                    seen_resolved.add(matched["resolved_path"])
-                    unique_needed.append(matched)
-
-            first = unique_needed[0]
-            cua.click_token(pid, window_id, first["element_token"])
-            mounted_folders.append({"name": first["name"], "path": first["path"], "resolved_path": first["resolved_path"]})
-            time.sleep(0.4)
-
-            for extra in unique_needed[1:]:
-                st = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
-                fbtn = find_folder_chip_button(st["elements"])
-                if not fbtn:
-                    raise DelegateError("Lost folder chip button while attaching extra folder.", code="FOLDER_CHIP_MISSING")
-                cua.click_token(pid, window_id, fbtn["element_token"], allow_ax_25204=True)
-                time.sleep(0.35)
-                mst = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
-                mitems = parse_folder_menu_items(mst["elements"])
-                target_item = next((m for m in mitems if m["resolved_path"] == extra["resolved_path"]), None)
-                if not target_item:
-                    raise DelegateError(f"Extra folder disappeared from menu: {extra['path']}", code="EXTRA_FOLDER_MISSING")
-                cua.click_token(pid, window_id, target_item["element_token"])
-                mounted_folders.append(
-                    {"name": target_item["name"], "path": target_item["path"], "resolved_path": target_item["resolved_path"]}
+            if live_items:
+                _write_cached_folders(
+                    [{"name": it["name"], "path": it["path"], "resolved_path": it["resolved_path"]} for it in live_items]
                 )
+
+                unique_needed: List[Dict[str, Any]] = []
+                seen_resolved: set[str] = set()
+                for rp in required_paths:
+                    matched = resolve_authorized_folder(rp, live_items, allow_home=allow_home)
+                    if matched["resolved_path"] not in seen_resolved:
+                        seen_resolved.add(matched["resolved_path"])
+                        unique_needed.append(matched)
+
+                first = unique_needed[0]
+                cua.click_token(pid, window_id, first["element_token"])
+                mounted_folders.append({"name": first["name"], "path": first["path"], "resolved_path": first["resolved_path"]})
                 time.sleep(0.4)
+
+                for extra in unique_needed[1:]:
+                    st = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
+                    fbtn = find_folder_chip_button(st["elements"])
+                    if not fbtn:
+                        raise DelegateError("Lost folder chip button while attaching extra folder.", code="FOLDER_CHIP_MISSING")
+                    cua.click_token(pid, window_id, fbtn["element_token"], allow_ax_25204=True)
+                    time.sleep(0.35)
+                    mst = cua.get_elements(pid, window_id, max_depth=14, max_elements=250, timeout_ms=5000)
+                    mitems = parse_folder_menu_items(mst["elements"])
+                    target_item = next((m for m in mitems if m["resolved_path"] == extra["resolved_path"]), None)
+                    if not target_item:
+                        raise DelegateError(f"Extra folder disappeared from menu: {extra['path']}", code="EXTRA_FOLDER_MISSING")
+                    cua.click_token(pid, window_id, target_item["element_token"])
+                    mounted_folders.append(
+                        {"name": target_item["name"], "path": target_item["path"], "resolved_path": target_item["resolved_path"]}
+                    )
+                    time.sleep(0.4)
+            else:
+                known_folders = _read_cached_folders()
+                if not known_folders:
+                    raise DelegateError("Could not read Connected Folders menu items from Gemini.app.", code="FOLDER_MENU_EMPTY")
+
+                unique_needed = []
+                seen_resolved = set()
+                for rp in required_paths:
+                    matched = resolve_authorized_folder(rp, known_folders, allow_home=allow_home)
+                    if matched["resolved_path"] not in seen_resolved:
+                        seen_resolved.add(matched["resolved_path"])
+                        unique_needed.append(matched)
+
+                with _frontmost_gemini_context(cua, pid, window_id):
+                    for needed in unique_needed:
+                        st_cur = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
+                        fbtn = find_folder_chip_button(st_cur["elements"])
+                        if not fbtn:
+                            raise DelegateError("Could not find folder chip button in Gemini.app.", code="FOLDER_CHIP_MISSING")
+                        cua.click_token(pid, window_id, fbtn["element_token"], allow_ax_25204=True)
+                        time.sleep(0.4)
+                        folder_label = needed.get("name") or Path(needed["resolved_path"]).name
+                        _select_folder_via_search_menu(cua, pid, window_id, folder_label)
+                        mounted_folders.append(
+                            {
+                                "name": needed["name"],
+                                "path": needed["path"],
+                                "resolved_path": needed["resolved_path"],
+                            }
+                        )
 
             st = cua.get_elements(pid, window_id, max_depth=14, max_elements=200, timeout_ms=5000)
             textarea = find_element(st["elements"], roles=("AXTextArea",))

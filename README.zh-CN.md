@@ -1,6 +1,8 @@
 # gemini-app-delegate
 
-[English](README.md) | **简体中文**
+[English](README.md) | **简体中文** | [排查经历与三阶段改造全记录](docs/troubleshooting-and-evolution.md)
+
+> **本 Fork 增强说明**：在原版 Task 模式基础上新增**纯后台 Chat 直通模式**（零抢焦点、零剪贴板、免文件夹弹窗）、**`session_key` 会话强绑定与防串台自动切回**、**`context_paths` 本地代码打包**（自动跳过二进制与 `.env`/密钥等敏感文件）、**`QUOTA_LIMITED` 限流结构化回传**以及针对 `Gemini.app 1.156.8.1774` 的 **`doctor` UI 契约自检**。完整前因后果、踩坑记录与实测数据见 [docs/troubleshooting-and-evolution.md](docs/troubleshooting-and-evolution.md)。
 
 把 macOS 原生 **Gemini.app（任务模式 + 关联文件夹）** 变成 **Claude Code、Codex、Antigravity、Cursor、OpenCode** 以及任意脚本的**零抢焦点后台工作节点**——一套代码同时提供 **通用 CLI + Stdio MCP Server + Agent Skill**。
 

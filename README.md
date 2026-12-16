@@ -1,6 +1,8 @@
 # gemini-app-delegate
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md) | [Troubleshooting & Evolution Log (ZH)](docs/troubleshooting-and-evolution.md)
+
+> **Fork Enhancements**: Adds silent background **Chat Mode** (zero focus steal, zero clipboard, zero folder dialogs), persistent **`session_key` conversation binding** with anti-hijack switch-back, local **`context_paths` code packing** (auto-skipping binaries & secrets), targeted `query` stability polling, **`QUOTA_LIMITED`** detection, and **`doctor` UI contract checks** for `Gemini.app 1.156.8.1774`. See [docs/troubleshooting-and-evolution.md](docs/troubleshooting-and-evolution.md) for the full troubleshooting journey and commit-by-commit breakdown.
 
 Turn macOS native **Gemini.app (Task Mode + Connected Folders)** into a **zero-focus-stealing background worker** for **Claude Code, Codex, Antigravity, Cursor, OpenCode**, or any shell script — via a single **CLI + Stdio MCP Server + Agent Skill**.
 

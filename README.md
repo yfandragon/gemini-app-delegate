@@ -1,8 +1,8 @@
 # gemini-app-delegate
 
-**English** | [简体中文](README.zh-CN.md) | [Troubleshooting & Evolution Log (ZH)](docs/troubleshooting-and-evolution.md)
+**English** | [简体中文](README.zh-CN.md) | [Phases 1–3 Log (ZH)](docs/troubleshooting-and-evolution.md) | [Phase 4 `gappd` Gateway & Architecture (ZH)](docs/phase4-architecture-and-journey.md)
 
-> **Fork Enhancements**: Adds silent background **Chat Mode** (zero focus steal, zero clipboard, zero folder dialogs), persistent **`session_key` conversation binding** with anti-hijack switch-back, local **`context_paths` code packing** (auto-skipping binaries & secrets), targeted `query` stability polling, **`QUOTA_LIMITED`** detection, and **`doctor` UI contract checks** for `Gemini.app 1.156.8.1774`. See [docs/troubleshooting-and-evolution.md](docs/troubleshooting-and-evolution.md) for the full troubleshooting journey and commit-by-commit breakdown.
+> **Fork Enhancements (v0.2.0)**: Adds **`gappd` local daemon (OpenAI-compatible `/v1/chat/completions` + SSE streaming)**, fast **`gapp` CLI** (piped stdin, interactive `gapp chat`, incremental `context_paths` diff), macOS **`launchd` LaunchAgent** (`gapp service install/uninstall/status/logs`) with silent `Gemini.app` background launch, persistent `cua-driver mcp` session + token-bucket rate limiter, silent background **Chat Mode**, persistent **`session_key` conversation binding**, **`QUOTA_LIMITED`** detection, and **`doctor` UI contract checks** for `Gemini.app 1.156.8.1774`. See [docs/troubleshooting-and-evolution.md](docs/troubleshooting-and-evolution.md) and [docs/phase4-architecture-and-journey.md](docs/phase4-architecture-and-journey.md).
 
 Turn macOS native **Gemini.app (Task Mode + Connected Folders)** into a **zero-focus-stealing background worker** for **Claude Code, Codex, Antigravity, Cursor, OpenCode**, or any shell script — via a single **CLI + Stdio MCP Server + Agent Skill**.
 
@@ -132,7 +132,33 @@ gemini-app-delegate jobs
 
 ---
 
-## MCP Integration (Claude Code / Codex / Antigravity / Cursor)
+## Phase 4 Quick Start: `gapp` CLI + `gappd` OpenAI Gateway (Recommended)
+
+### 1. Optional Background Service (`launchd`, user-level, no `sudo`)
+```bash
+gapp service install    # Start gappd on 127.0.0.1:18789 and enable login auto-start
+gapp service status     # Inspect gappd, cua-driver, and Gemini.app window cache
+gapp service logs       # View daemon stdout/stderr logs
+gapp service uninstall  # Cleanly stop and remove LaunchAgent with zero residue
+```
+
+### 2. Connect Any OpenAI-Compatible Client
+Point Orca, OpenCode, Cursor, Raycast, or Cherry Studio to:
+- **Base URL**: `http://127.0.0.1:18789/v1`
+- **API Key**: empty or any placeholder (set `GAPP_API_KEY` env var to enforce Bearer auth)
+- **Models**: `gemini-app/current` (recommended default — keeps your active `Gemini.app` model with zero switch overhead), `gemini-app/fast`, `gemini-app/deep`
+
+### 3. Fast Terminal CLI (`gapp`, zero host LLM)
+```bash
+gapp "Explain consistent hashing in simple terms"
+git diff | gapp -s code-review "Review for bugs and edge cases"
+gapp -s arch -c ~/dev/my-app/src "Trace the data flow"   # Incremental diff from turn 2+
+gapp chat -s my-topic                                   # Interactive streaming REPL
+```
+
+---
+
+## MCP Integration (Claude Code / Codex / Antigravity / Cursor / Orca)
 
 `gemini-app-delegate --mcp` exposes 7 MCP tools: `gemini_app_doctor`, `gemini_app_folders`, `gemini_app_delegate`, `gemini_app_status`, `gemini_app_wait`, `gemini_app_read_result`, and `gemini_app_jobs`.
 

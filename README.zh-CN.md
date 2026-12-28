@@ -1,8 +1,8 @@
 # gemini-app-delegate
 
-[English](README.md) | **简体中文** | [排查经历与三阶段改造全记录](docs/troubleshooting-and-evolution.md)
+[English](README.md) | **简体中文** | [Phases 1–3 排查改造记录](docs/troubleshooting-and-evolution.md) | [Phase 4 `gappd` 网关与演进全记录](docs/phase4-architecture-and-journey.md)
 
-> **本 Fork 增强说明**：在原版 Task 模式基础上新增**纯后台 Chat 直通模式**（零抢焦点、零剪贴板、免文件夹弹窗）、**`session_key` 会话强绑定与防串台自动切回**、**`context_paths` 本地代码打包**（自动跳过二进制与 `.env`/密钥等敏感文件）、**`QUOTA_LIMITED` 限流结构化回传**以及针对 `Gemini.app 1.156.8.1774` 的 **`doctor` UI 契约自检**。完整前因后果、踩坑记录与实测数据见 [docs/troubleshooting-and-evolution.md](docs/troubleshooting-and-evolution.md)。
+> **本 Fork 增强说明（v0.2.0）**：在原版 Task 模式与 Phase 1–3 纯后台 Chat 模式基础上，新增 **`gappd` 常驻本地网关（OpenAI 兼容 `/v1/chat/completions` + SSE 实时流式）**、**极速终端 CLI `gapp`**（支持 Unix 管道、交互式 REPL）、**macOS `launchd` 开机自启与 `Gemini.app` 按需后台静默拉起**、**常驻 `cua-driver mcp` 长连接 + 令牌桶限流 + `context_paths` 增量 Diff**。完整演进脉络、风险评估与实测数据见 [docs/phase4-architecture-and-journey.md](docs/phase4-architecture-and-journey.md)。
 
 把 macOS 原生 **Gemini.app（任务模式 + 关联文件夹）** 变成 **Claude Code、Codex、Antigravity、Cursor、OpenCode** 以及任意脚本的**零抢焦点后台工作节点**——一套代码同时提供 **通用 CLI + Stdio MCP Server + Agent Skill**。
 
@@ -159,6 +159,49 @@ gemini-app-delegate jobs
 
 ---
 
+## Phase 4 极速体验：`gapp` 命令 + `gappd` 通用 OpenAI 网关（推荐）
+
+不想每次在聊天框手敲 `gapp` 前缀、或者想脱离单一客户端，在 **Orca / OpenCode / Cursor / Raycast / 终端** 里直接把 `Gemini.app` 当本地模型使用？
+
+### 1. 一键开启开机自启（仅用户级 LaunchAgent，免 `sudo`）
+```bash
+# 安装并立即启动 gappd 后台网关（监听 127.0.0.1:18789）
+gapp service install
+
+# 查看运行状态与健康检查（含 Gemini.app 未打开时的静默后台拉起）
+gapp service status
+
+# 查看后台日志 / 随时一键卸载自启
+gapp service logs
+gapp service uninstall
+```
+
+### 2. 在任意支持 OpenAI 接口的客户端直接接入
+在 Orca、OpenCode、Cursor、Raycast、Cherry Studio 等客户端新增自定义 OpenAI Provider：
+- **Base URL**：`http://127.0.0.1:18789/v1`
+- **API Key**：留空或填任意占位符（如需本机鉴权可设置环境变量 `GAPP_API_KEY`）
+- **可用模型**：
+  - `gemini-app/current`（推荐默认：跟随 `Gemini.app` 当前选中模型，零切换开销）
+  - `gemini-app/fast`（快速档，仅后台切换尝试，绝不抢焦点）
+  - `gemini-app/deep`（深度思考档，如 `Neon 高` / `Hydrogen 高`）
+
+### 3. 终端极速直连（零宿主 LLM 介入）
+```bash
+# 直接流式提问
+gapp "用通俗的话解释什么是一致性哈希"
+
+# 配合 Unix 管道做代码审查
+git diff | gapp -s code-review "做一次严格的安全与边界检查"
+
+# 附带本地目录上下文（第 2 轮起自动只发增量 Diff）
+gapp -s arch -c ~/dev/my-app/src "梳理核心流程并找出潜在竞态"
+
+# 终端多轮交互式对话
+gapp chat -s my-topic
+```
+
+---
+
 ## 接入 Orca / Claude Code / Codex / Antigravity / Cursor（MCP 手把手配置）
 
 先查一下本机命令的完整路径（GUI 客户端往往不读你的 shell `PATH`，填完整路径最稳）：
@@ -195,7 +238,9 @@ which gemini-app-delegate
 ### 常见问题（FAQ）
 - **模型怎么选？**：默认**不会擅自替你切换模型**，你在 `Gemini.app` 里当前选了哪个模型（如 Pro / Flash），它就用哪个模型。
 - **小号额度用完了会怎样？**：工具检测到限流提示后会返回 `QUOTA_LIMITED` 并标记不可自动重试，避免你的 Agent 死循环空耗，方便直接切回主模型继续干活。
-- **为什么不建议开太多并发？**：内部已带 `dispatch.lock` 串行排队和 2 秒冷却间隔，保护账号不容易触发降级。
+- **为什么同个 Orca 对话里有时会新开 Gemini 会话？**：v0.2.0 已收紧 MCP 工具契约，要求调用方在同一宿主对话内无论换多少话题都复用同一个 `session_key` 且保持 `new_chat=false`；同时 MCP 的 Chat 模式在检测到 `gappd` 运行时会自动走常驻后台加速。
+- **并发与限流保护**：采用令牌桶限流（允许连续突发 3 轮 0ms 冷却，长窗口平滑限速）+ `dispatch.lock` 串行队列保护，既快又不容易触发降级。
+- **如何彻底卸载/停用后台服务？**：运行 `gapp service uninstall` 即可一键停用并删除开机自启（零残留），完全不影响其他任何模型与工具。
 
 同时提供通用 Agent Skill（[`skills/gemini-app-delegate/SKILL.md`](skills/gemini-app-delegate/SKILL.md)），放进支持 Skill 的 Agent 即可自动按能力边界分流任务。
 

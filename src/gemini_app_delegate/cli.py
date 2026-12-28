@@ -2591,6 +2591,10 @@ MCP_TOOLS = [
         "name": "gemini_app_delegate",
         "description": (
             "Delegate a question or task to macOS native Gemini.app (separate Gemini App quota). "
+            "When the user prefixes a request with 'gapp' for external research, Q&A, writing, or code analysis, "
+            "call this tool directly instead of answering on your own (unless the user is asking purely about local files or MCP/process status). "
+            "IMPORTANT: Reuse the SAME session_key across ALL turns and topic changes within a single host conversation, "
+            "and keep new_chat=false unless the user explicitly asks to reset or start a brand-new Gemini chat. "
             "By default (mode='auto' without workdir/files), runs 100% silently in the background via Chat Mode "
             "with zero focus steal, zero folder dialogs, and zero clipboard usage, returning the reply directly. "
             "Pass workdir (or mode='task') only when Gemini.app needs to read/write local files via Task Mode."
@@ -2608,12 +2612,19 @@ MCP_TOOLS = [
                 },
                 "session_key": {
                     "type": "string",
-                    "description": "Stable session/topic identifier to bind to one Gemini.app conversation (omit to reuse '<caller>:default').",
+                    "description": (
+                        "Stable identifier bound to the CURRENT host conversation (DO NOT change per topic!). "
+                        "Always pass the exact same session_key across all turns and topic shifts in one host chat, "
+                        "or omit it to reuse '<caller>:default'."
+                    ),
                 },
                 "new_chat": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Explicitly start a brand-new conversation instead of reusing the conversation bound to session_key.",
+                    "description": (
+                        "Keep false by default so follow-ups stay in the same Gemini.app conversation even when the topic changes. "
+                        "Set true ONLY when the user explicitly asks to start a brand-new or reset Gemini conversation."
+                    ),
                 },
                 "context_paths": {
                     "type": "array",
@@ -2724,6 +2735,53 @@ def _resolve_execution_mode(
     return "chat"
 
 
+def _try_daemon_chat(args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Forward Chat Mode MCP calls to running `gappd` when available for persistent speedups."""
+    import http.client
+    from .service import DEFAULT_HOST, DEFAULT_PORT, probe_daemon_health
+
+    host = DEFAULT_HOST
+    port = int(os.environ.get("GAPP_PORT", DEFAULT_PORT))
+    if not probe_daemon_health(host=host, port=port, timeout=0.35):
+        return None
+
+    payload = {
+        "prompt": str(args["prompt"]),
+        "mode": "chat",
+        "new_chat": bool(args.get("new_chat", False)),
+        "session_key": args.get("session_key"),
+        "context_paths": list(args.get("context_paths") or []),
+        "max_context_bytes": int(args.get("max_context_bytes", DEFAULT_MAX_CONTEXT_BYTES)),
+        "model": args.get("model"),
+        "caller": detect_caller(args.get("caller")),
+        "timeout_sec": float(args.get("timeout_sec", 180)),
+        "stream": False,
+    }
+    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get("GAPP_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    conn = http.client.HTTPConnection(host, port, timeout=float(payload["timeout_sec"]) + 20.0)
+    try:
+        conn.request("POST", "/v1/delegate", body=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw else {}
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+    if resp.status >= 400:
+        raise DelegateError(
+            str(data.get("error") or f"gappd returned HTTP {resp.status}"),
+            code=str(data.get("code") or "GAPPD_ERROR"),
+            details=data.get("details") if isinstance(data.get("details"), dict) else {},
+        )
+    return data
+
+
 def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
     cua = CuaClient()
     if name == "gemini_app_folders":
@@ -2746,6 +2804,10 @@ def _handle_mcp_tool(name: str, args: Dict[str, Any]) -> Any:
 
         if resolved_mode == "chat":
             wait_flag = bool(args["wait"]) if "wait" in args else True
+            if wait_flag:
+                proxied = _try_daemon_chat(args)
+                if proxied is not None:
+                    return proxied
             return dispatch_chat(
                 cua,
                 prompt=str(args["prompt"]),
@@ -2957,6 +3019,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_ss = sub.add_parser("sessions", help="List persistent session_key -> Gemini conversation bindings.")
     p_ss.add_argument("--json", action="store_true")
 
+    p_sv = sub.add_parser("serve", help="Run the persistent gappd HTTP/SSE gateway daemon.")
+    p_sv.add_argument("--host", default="127.0.0.1")
+    p_sv.add_argument("--port", type=int, default=int(os.environ.get("GAPP_PORT", 18789)))
+    p_sv.add_argument("--no-auto-launch", action="store_true", help="Do not silently launch Gemini.app if closed.")
+
+    p_svc = sub.add_parser("service", help="Manage macOS LaunchAgent auto-start for gappd.")
+    svc_sub = p_svc.add_subparsers(dest="service_action", required=True)
+    p_svc_in = svc_sub.add_parser("install")
+    p_svc_in.add_argument("--host", default="127.0.0.1")
+    p_svc_in.add_argument("--port", type=int, default=int(os.environ.get("GAPP_PORT", 18789)))
+    p_svc_in.add_argument("--no-auto-launch", action="store_true")
+    svc_sub.add_parser("uninstall")
+    p_svc_st = svc_sub.add_parser("status")
+    p_svc_st.add_argument("--host", default="127.0.0.1")
+    p_svc_st.add_argument("--port", type=int, default=int(os.environ.get("GAPP_PORT", 18789)))
+    p_svc_lg = svc_sub.add_parser("logs")
+    p_svc_lg.add_argument("-n", "--lines", type=int, default=60)
+
     return p
 
 
@@ -2970,6 +3050,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.cmd:
         parser.print_help()
         return 2
+
+    if args.cmd == "serve":
+        from .daemon import run_daemon_server
+
+        return run_daemon_server(host=args.host, port=args.port, auto_launch=not args.no_auto_launch)
+
+    if args.cmd == "service":
+        from .service import install_service, service_logs, service_status, uninstall_service
+
+        if args.service_action == "install":
+            res = install_service(host=args.host, port=args.port, auto_launch=not args.no_auto_launch)
+            _emit(res)
+            return 0 if res.get("ok") else 1
+        if args.service_action == "uninstall":
+            _emit(uninstall_service())
+            return 0
+        if args.service_action == "status":
+            _emit(service_status(host=args.host, port=args.port))
+            return 0
+        if args.service_action == "logs":
+            res = service_logs(lines=args.lines)
+            if res["stdout_tail"]:
+                print("=== stdout ===\n" + res["stdout_tail"])
+            if res["stderr_tail"]:
+                print("=== stderr ===\n" + res["stderr_tail"])
+            return 0
 
     cua = CuaClient()
     try:

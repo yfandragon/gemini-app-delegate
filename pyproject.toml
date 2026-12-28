@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini-app-delegate"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-focus-stealing CLI & MCP bridge to delegate tasks from any AI coding agent to macOS native Gemini.app (Task Mode)"
 readme = "README.md"
 license = "MIT"
@@ -33,6 +33,7 @@ Issues = "https://github.com/monkey-sking/gemini-app-delegate/issues"
 
 [project.scripts]
 gemini-app-delegate = "gemini_app_delegate.cli:main"
+gapp = "gemini_app_delegate.gapp_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
